@@ -5,13 +5,13 @@ import (
 	"strings"
 )
 
-// externalID builds the globally-unique messages.external_id:
+// externalID builds messages.external_id, unique within an organization:
 //
 //	wmw.<own>.<chat>.<sender>.<id>
 //
-// whatsmeow message IDs are only unique per chat, while OpenBSP has a global
-// unique constraint, so the ID is namespaced by the session's own number and
-// the chat. The sender segment (canonical digits of who sent the message;
+// whatsmeow message IDs are only unique per chat, while an organization may
+// hold several sessions, so the ID is namespaced by the session's own number
+// and the chat. The sender segment (canonical digits of who sent the message;
 // equals <own> for own messages) exists because quoting/reacting on the
 // WhatsApp protocol needs the full MessageKey {chat, id, fromMe,
 // participant}: direction falls out of sender == own, and sender doubles as
