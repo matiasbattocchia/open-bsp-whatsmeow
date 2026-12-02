@@ -185,6 +185,7 @@ func (m *Manager) handleHistorySync(session *Session, evt *events.HistorySync) {
 
 			pending.Messages = append(pending.Messages, message)
 			pending.Messages = append(pending.Messages, historyReactions(session, parsed, webMsg, message)...)
+			meetAuthor(m, session, parsed.Info)
 			imported++
 			if len(pending.Messages) >= historyBatchSize {
 				flush()

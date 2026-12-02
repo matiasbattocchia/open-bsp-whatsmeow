@@ -48,7 +48,7 @@ open-bsp-whatsmeow ─►  whatsapp-web-webhook     (inbound messages)   │
 | `BRIDGE_TOKEN`  | yes      | Shared bearer token (must match `WHATSAPP_WEB_TOKEN` in OpenBSP) |
 | `LISTEN_ADDR`   | no       | Default `:$PORT` (PaaS convention) or `:8081`            |
 | `LOG_LEVEL`     | no       | Default `INFO`                                           |
-| `LINK_EVENTS`   | no       | `true` also posts a paired session's link state to the management function: `disconnected` when its socket drops, `connected` when whatsmeow has it back. Default `false` — OpenBSP's management function accepts only the pairing `connected` and `logged_out` |
+| `LINK_EVENTS`   | no       | `true` also posts a paired session's link state to the management function: `disconnected` when its socket drops, `connected` when whatsmeow has it back. A pairing's `connected` carries `extra.device_jid`; a reconnect's carries none. Default `false`. OpenBSP takes a reconnect only to lift a `replaced` or `outdated` issue and reads nothing of `disconnected`, so it is safe on |
 | `HISTORY_DAYS`  | no       | How many days of history a pairing that names no range asks the phone for, as a full sync. Default `60`. The request rides the pairing, so a number already paired keeps what it got |
 
 OpenBSP side (`supabase/functions/.env`): set `WHATSAPP_WEB_URL` to this
@@ -117,6 +117,10 @@ services:
   with — so somebody known to the wire by pushname alone is not in the book.
   `q` is required (422 without it) and 25 entries is the most one lookup
   answers: this is a lookup, not a dump.
+- `GET /profiles/{address}/{peer}` — who a number reaches, before anyone
+  writes to it: `{on_whatsapp, name?, profile?}`, `name` a business's verified
+  name else the pushname the session holds. `profile` is read afresh and
+  posted on the contacts feed too (below).
 - `DELETE /sessions/{address}` — logout + delete device.
 - The groups, on the session `{address}`; `{group}` is the group's JID, the
   `conversation_address` its messages carry. Members are canonical phone
@@ -198,7 +202,13 @@ Working end to end:
   carrying `engaged_until` (RFC 3339) shows the session online until the
   latest such moment, then offline again. While online, the account's phone
   stops notifying new messages
-- Contact pushnames
+- Contact pushnames, and profiles: the first time an account meets somebody
+  (their message, or its own to them) it reads their profile — `about`,
+  `verified_name`, `verified_level`, `picture_id`, `lid`, `devices` (how
+  many), `read_at`, each present, empty when WhatsApp says nothing — and posts
+  it on the contacts feed as `extra.profile`; again whenever
+  `GET /profiles` asks. Reads go out 20 people every 10 seconds, so a
+  pairing's history does not burst
 - QR + phone-code pairing with rotation polling, logout, session-death
   (`logged_out`) notification to management, and `temporary_ban`,
   `client_outdated` (WhatsApp refuses this whatsmeow) and `replaced` (another

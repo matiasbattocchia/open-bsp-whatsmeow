@@ -100,6 +100,9 @@ type Session struct {
 
 	// WhatsApp refused this session's client as outdated, and the receiver heard.
 	outdated atomic.Bool
+
+	// The people waiting for their profile's first read (profiles.go).
+	profiles profileQueue
 }
 
 // noteGroup keeps what a read of a group says: its subject, the namespace it
@@ -201,6 +204,11 @@ type Manager struct {
 	mu       sync.RWMutex
 	sessions map[string]*Session        // by Address
 	pending  map[string]*PendingSession // by pairing session id
+
+	// How a profile is read (profiles.go), nil the session's own client, and how
+	// often, zero PROFILE_TICK.
+	userInfo    func(context.Context, *Session, []types.JID) (map[types.JID]types.UserInfo, error)
+	profileTick time.Duration
 }
 
 func NewManager(st *Store, openbsp *OpenBSP, log waLog.Logger) *Manager {

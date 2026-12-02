@@ -1026,33 +1026,12 @@ func (s *Server) handleSessionStatus(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, status)
 }
 
-// handleContacts reads the account's address book — the read side of the
-// same book "contact" dispatch writes. A query is required and the answer is
-// the entries that match it: this is a lookup, never a dump of everybody the
-// account has ever heard from.
-//
-// What counts as an entry is what the consumer sees as `sender_saved`: a name
-// the ACCOUNT gave (FullName, FirstName), which is what app state carries
-// between a person's devices. Somebody who only ever supplied a pushname is
-// known to the wire, not saved in the book, and stays out of the answer.
-//
-// A query matches a name by the consumer's own name rule (liquen's
-// `store/names.ts`, the same three lines): case and accents folded, and every
-// word of the query found somewhere in the name, in any order — so the
-// calendar's `REVECO EDGARDO` finds the phone's `Edgardo Reveco`, and one word
-// still matches on a substring, the way a person searches their own phone.
-// Digits match the address, so a number nobody has written to still finds
-// whoever it is saved as.
-//
-// The store keys an entry by whichever JID app state carried it under, phone
-// or LID; the address answered is the canonical one every other address the
-// bridge emits is in, so a caller can write to it. One person saved under
-// both keys is one entry.
 // handleProfile answers what WhatsApp shows of a number before anyone writes
 // to it: whether an account answers there, and the name it goes by — a
 // business's verified name, else the push name the session holds for it. A
 // person's push name reaches a session only once they have written, so a
-// stranger's answer may carry no name.
+// stranger's answer may carry no name. It reads the number's profile afresh
+// (profiles.go), answered as `profile` and posted on the contacts feed.
 func (s *Server) handleProfile(w http.ResponseWriter, r *http.Request) {
 	session := s.manager.Get(r.PathValue("address"))
 	if session == nil {
@@ -1094,9 +1073,38 @@ func (s *Server) handleProfile(w http.ResponseWriter, r *http.Request) {
 	if name != "" {
 		out["name"] = name
 	}
+	// Asked about, the profile is read afresh, and posted on the contacts feed too.
+	profiles, err := s.manager.postProfiles(r.Context(), session, []queuedPerson{{address: peer, jid: found[0].JID}})
+	if err != nil {
+		s.log.Warnf("Read profile of %s for %s failed: %v", peer, session.Address, err)
+	} else if profile, ok := profiles[peer]; ok {
+		out["profile"] = profile
+	}
 	writeJSON(w, out)
 }
 
+// handleContacts reads the account's address book — the read side of the
+// same book "contact" dispatch writes. A query is required and the answer is
+// the entries that match it: this is a lookup, never a dump of everybody the
+// account has ever heard from.
+//
+// What counts as an entry is what the consumer sees as `sender_saved`: a name
+// the ACCOUNT gave (FullName, FirstName), which is what app state carries
+// between a person's devices. Somebody who only ever supplied a pushname is
+// known to the wire, not saved in the book, and stays out of the answer.
+//
+// A query matches a name by the consumer's own name rule (liquen's
+// `store/names.ts`, the same three lines): case and accents folded, and every
+// word of the query found somewhere in the name, in any order — so the
+// calendar's `REVECO EDGARDO` finds the phone's `Edgardo Reveco`, and one word
+// still matches on a substring, the way a person searches their own phone.
+// Digits match the address, so a number nobody has written to still finds
+// whoever it is saved as.
+//
+// The store keys an entry by whichever JID app state carried it under, phone
+// or LID; the address answered is the canonical one every other address the
+// bridge emits is in, so a caller can write to it. One person saved under
+// both keys is one entry.
 func (s *Server) handleContacts(w http.ResponseWriter, r *http.Request) {
 	session := s.manager.Get(r.PathValue("address"))
 	if session == nil {

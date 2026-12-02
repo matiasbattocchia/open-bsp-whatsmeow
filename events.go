@@ -201,6 +201,17 @@ func (m *Manager) handleEvent(session *Session, evt any) {
 	}
 }
 
+// meetAuthor is the account meeting whoever it exchanged a message with: the
+// author of somebody else's, the peer of its own in a direct chat.
+func meetAuthor(m *Manager, session *Session, info types.MessageInfo) {
+	switch {
+	case !info.IsFromMe:
+		m.meet(session, info.Sender, info.SenderAlt)
+	case !chatByJID(info.MessageSource):
+		m.meet(session, info.Chat, info.RecipientAlt)
+	}
+}
+
 // REPLACED_GRACE is how long a process that lost its session to another
 // connection waits before saying so: longer than a deploy keeps the old container
 // beside the new one.
@@ -1273,6 +1284,7 @@ func (m *Manager) postMessage(session *Session, evt *events.Message, content *Me
 	}
 
 	batch.Messages = append(batch.Messages, message)
+	meetAuthor(m, session, evt.Info)
 
 	// An offline queue is ONE arrival, however many messages it holds: everything said
 	// while the host slept lands at once, and posted one by one it reads to the consumer

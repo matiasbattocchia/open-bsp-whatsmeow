@@ -205,6 +205,17 @@ func finishOpen(ctx context.Context, db *sql.DB, dialect string, log waLog.Logge
 		return nil, fmt.Errorf("create bridge_poll_votes: %w", err)
 	}
 
+	// The people whose profile each account has read once (profiles.go).
+	if _, err := db.ExecContext(ctx, `
+		create table if not exists bridge_profiles (
+			account text not null,
+			peer    text not null,
+			read_at bigint not null,
+			primary key (account, peer)
+		)`); err != nil {
+		return nil, fmt.Errorf("create bridge_profiles: %w", err)
+	}
+
 	// Existing databases predate these columns; neither engine has a portable
 	// IF NOT EXISTS for one, so the duplicate-column error is the no-op path.
 	for _, column := range []string{
@@ -322,6 +333,27 @@ func (s *Store) AddPollOption(ctx context.Context, externalID, option string) (b
 		update bridge_polls set options = $2 where external_id = $1`,
 		externalID, string(options))
 	return err == nil, err
+}
+
+// ProfileRead answers whether account has read peer's profile before.
+func (s *Store) ProfileRead(ctx context.Context, account, peer string) (bool, error) {
+	var one int
+	err := s.DB.QueryRowContext(ctx, `
+		select 1 from bridge_profiles where account = $1 and peer = $2`,
+		account, peer).Scan(&one)
+	if err == sql.ErrNoRows {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+// SaveProfileRead notes that account read peer's profile at at.
+func (s *Store) SaveProfileRead(ctx context.Context, account, peer string, at time.Time) error {
+	_, err := s.DB.ExecContext(ctx, `
+		insert into bridge_profiles (account, peer, read_at) values ($1, $2, $3)
+		on conflict (account, peer) do update set read_at = excluded.read_at`,
+		account, peer, at.UnixMilli())
+	return err
 }
 
 // SaveInteractive keeps the choices a message offered (InteractiveData as JSON).
