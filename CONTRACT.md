@@ -99,6 +99,7 @@ arm automation, while a room line informs and wakes nobody.
 | History: edits, revokes, votes, reactions, added options, sent on their own | drops: no content, the history's copy of their message already holds them | – | – |
 | History: the reactions a message carries (`WebMessageInfo.Reactions`) | sends each as a `reaction` row, as live | stored | stored |
 | History: the votes a poll carries | used: seed the tally a later vote reports | – | – |
+| History: system lines (`WebMessageInfo` stubs: joins, renames, number and security-code changes) | drops, **gap**: read as an empty envelope | – | – |
 
 ## Message fields
 
@@ -127,7 +128,7 @@ The bridge sends each field when it knows it.
 | Any other secret-encrypted change (a scheduled message, …) | sends `unsupported` `secretEncrypted`, `re_message_id` the original | stored | stored |
 | Revoke | sends `revokes` | used: the original's `status.deleted`; `external_id`, chat and sender ignored | stored, its own line |
 | Receipt: delivered, read, read-self | sends `statuses` | used: merged into the row's `status` | used: merged into the line's status |
-| Receipt: played, played-self (a voice note heard, a view-once medium opened) | sends `statuses`, `played` | used: merged into the row's `status` | ignored: `read` already said it |
+| Receipt: played, played-self (a voice note heard, a view-once medium opened) | sends `statuses`, `played` | used: merged into the row's `status`, shown as read | used: the `played` stage past `read`, stamped `played_at` |
 | Receipt: retry, sender, server-error, inactive, peer_msg, hist_sync | drops: no content, the devices' own bookkeeping | – | – |
 
 ## Room lines
@@ -168,6 +169,7 @@ What the bridge takes from these events and does not send:
 | Item | Bridge | OpenBSP | liquen |
 |---|---|---|---|
 | `contacts`: a pushname heard live or in history | sends | used: `contacts_addresses.extra` | used: name cache; the account's own name onto its connection |
+| `contacts`: a person's profile, `extra.profile` (`about`, `verified_name`, `verified_level`, `picture_id`, `lid`, `devices`, `read_at`), read the first time the account meets them and whenever `GET /profiles` asks | sends | used: `contacts_addresses.extra.profile` | ignored: the feed is a name cache there |
 | `typing` (`ChatPresence`) | sends | ignored | used: `status.typing` on the chat's newest lines |
 | Media bytes | sends to `/media` | stored | stored |
 
@@ -176,12 +178,12 @@ What the bridge takes from these events and does not send:
 | Word | Bridge | OpenBSP | liquen |
 |---|---|---|---|
 | `connected` on pairing | sends | used: the account connected | used: `connected` |
-| `connected` on a reconnect | sends with `LINK_EVENTS` | used: the same upsert | used: `connected` |
+| `connected` on a reconnect (no `device_jid`) | sends with `LINK_EVENTS` | used: lifts a `replaced` or `outdated` issue, nothing else, and not while another organization has the number connected | used: `connected` |
 | `disconnected` | sends with `LINK_EVENTS` | ignored: whatsmeow reconnects by itself | used: `unavailable` |
 | `logged_out` | sends | used: disconnected, with an issue | used: `signed_out` |
 | `temporary_ban` | sends | used: disconnected, with an issue | used: `suspended` |
-| `replaced` (`StreamReplaced`), two minutes later, unless the process ended or reconnected | sends | used: a warning in the organization's `logs`, the account's status left as is | used: `unavailable` |
-| `client_outdated` (`ClientOutdated`), once a process | sends | used: a warning in the organization's `logs`, the account's status left as is | used: `failing` |
+| `replaced` (`StreamReplaced`), two minutes later, unless the process ended or reconnected | sends | used: disconnected, with the issue `replaced` | used: `unavailable` |
+| `client_outdated` (`ClientOutdated`), once a process | sends | used: disconnected, with the issue `outdated` | used: `failing` |
 | A word the consumer does not know | | ignored | ignored |
 
 ## whatsmeow events the bridge takes with nothing to post
@@ -197,11 +199,12 @@ What the bridge takes from these events and does not send:
 
 | Event | What it is | |
 |---|---|---|
-| `MediaRetry` | a sender's phone uploaded an expired medium again | later |
-| `PushName`, `BusinessName` | a name that changed, seen on a message | none needed: every message carries its sender's name |
-| `UserAbout` | a contact's about text changed | not chased: whatsmeow sends it only while connected and keeps none of it |
+| `MediaRetry` | a sender's phone uploaded an expired medium again; asked with `SendMediaRetryReceipt` | **gap**: an expired medium stays a placeholder |
+| `PushName`, `BusinessName` | a name that changed, seen on a message | **gap**: the change is not posted; the new name rides the message |
+| `UserAbout` | a contact's about text changed | used by nothing: whatsmeow sends it only while connected and keeps none of it; the profile read says the about text |
 | `UserStatusMute` | the account muted a contact's statuses | none: Status is no conversation |
-| `Presence` | online and last seen; needs a subscription per contact | open |
-| `Star`, `DeleteForMe` | the account's own view of a message | open |
+| `Presence` | online and last seen; needs a subscription per contact | **gap** |
+| `Star` | the account starred a message: its own bookmark | open |
+| `DeleteForMe` | the account deleted a message from its own devices only | **gap** |
 | `IdentityChange` | a contact's keys changed | open |
 | Pairing, QR, keep-alive | the bridge's own work | no wire item |
