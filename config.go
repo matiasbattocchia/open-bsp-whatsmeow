@@ -30,12 +30,6 @@ type Config struct {
 	BridgeToken string
 	// HTTP listen address for dispatcher/management calls.
 	ListenAddr string
-	// Report a paired session's link state to the management function:
-	// `disconnected` when its socket drops, `connected` when whatsmeow has it
-	// back (the pair brackets the outage). Off ⇒ only the pairing
-	// `connected` and `logged_out` are posted, which is all OpenBSP's
-	// management function accepts.
-	LinkEvents bool
 	// How many days of history a pairing asks the phone for (HISTORY_DAYS).
 	// The request rides the pairing, so a number already paired keeps what
 	// it got.
@@ -59,13 +53,6 @@ func ConfigFromEnv() (*Config, error) {
 	}
 	if cfg.BridgeToken == "" {
 		return nil, fmt.Errorf("BRIDGE_TOKEN is required")
-	}
-	if raw := os.Getenv("LINK_EVENTS"); raw != "" {
-		on, err := strconv.ParseBool(raw)
-		if err != nil {
-			return nil, fmt.Errorf("LINK_EVENTS: %w", err)
-		}
-		cfg.LinkEvents = on
 	}
 	days, err := historyDays(os.Getenv("HISTORY_DAYS"))
 	if err != nil {

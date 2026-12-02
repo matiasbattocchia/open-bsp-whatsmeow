@@ -73,8 +73,7 @@ func (m *Manager) handleEvent(session *Session, evt any) {
 
 	case *events.TemporaryBan:
 		// WhatsApp barred the number for a while: nothing goes in or out until it
-		// lifts, and the receiver should say so rather than call it a drop. Posted
-		// whatever LINK_EVENTS says, like a logout: it is not link noise.
+		// lifts, and the receiver should say so rather than call it a drop.
 		m.log.Warnf("Session %s temporarily banned: %v", session.Address, v)
 		extra := map[string]any{"code": int(v.Code)}
 		if v.Expire > 0 {

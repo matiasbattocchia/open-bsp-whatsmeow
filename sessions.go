@@ -696,12 +696,8 @@ func (m *Manager) completePairing(session *Session, ownJID types.JID) {
 	}
 }
 
-// postLinkState reports a paired session's socket coming or going, when the
-// receiver takes such events (OpenBSP.LinkEvents).
+// postLinkState reports a paired session's socket coming or going.
 func (m *Manager) postLinkState(session *Session, state string) {
-	if !m.openbsp.LinkEvents {
-		return
-	}
 	m.log.Infof("Session %s %s", session.Address, state)
 	if err := session.receiver.PostSessionEvent(SessionEvent{
 		Event:          state,

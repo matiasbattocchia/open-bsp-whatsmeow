@@ -2,11 +2,14 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
+	"strings"
 	"time"
 
 	"go.mau.fi/whatsmeow/proto/waWeb"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
+	waLog "go.mau.fi/whatsmeow/util/log"
 )
 
 // History import batch size: syncs can carry thousands of messages, so they
@@ -78,6 +81,7 @@ func (m *Manager) handleHistorySync(session *Session, evt *events.HistorySync) {
 	}
 
 	imported, skipped := 0, 0
+	stubs := historyStubs{}
 	for _, conversation := range evt.Data.GetConversations() {
 		chat, err := types.ParseJID(conversation.GetID())
 		if err != nil || chat == types.StatusBroadcastJID {
@@ -89,6 +93,7 @@ func (m *Manager) handleHistorySync(session *Session, evt *events.HistorySync) {
 
 		for _, historyMsg := range conversation.GetMessages() {
 			webMsg := historyMsg.GetMessage()
+			stubs.note(chat, webMsg)
 			parsed, err := session.Client.ParseWebMessage(chat, webMsg)
 			if err != nil || !session.history.posts(parsed.Info.Timestamp) {
 				skipped++
@@ -216,6 +221,45 @@ func (m *Manager) handleHistorySync(session *Session, evt *events.HistorySync) {
 
 	m.log.Infof("History sync (%s) for %s done: %d imported, %d skipped",
 		syncType, session.Address, imported, skipped)
+	stubs.log(m.log, session.Address)
+}
+
+// STUB_SAMPLES is how many of one kind of system line the import log shows.
+const STUB_SAMPLES = 3
+
+// historyStubs tallies the system lines a history sync carries — a member added,
+// a subject changed, a missed call, a security code or a number changed — which
+// WhatsApp sends as a stub type and a list of parameters, documented nowhere.
+// The bridge posts none of them yet; the log shows each kind it met, how often,
+// and a few of its parameters, so the mapping can be written against real ones.
+type historyStubs map[waWeb.WebMessageInfo_StubType]*stubTally
+
+type stubTally struct {
+	count   int
+	samples []string
+}
+
+func (h historyStubs) note(chat types.JID, webMsg *waWeb.WebMessageInfo) {
+	stub := webMsg.GetMessageStubType()
+	if stub == waWeb.WebMessageInfo_UNKNOWN {
+		return
+	}
+	tally := h[stub]
+	if tally == nil {
+		tally = &stubTally{}
+		h[stub] = tally
+	}
+	tally.count++
+	if len(tally.samples) < STUB_SAMPLES {
+		tally.samples = append(tally.samples, fmt.Sprintf("%s %q", chat.Server, webMsg.GetMessageStubParameters()))
+	}
+}
+
+func (h historyStubs) log(log waLog.Logger, address string) {
+	for stub, tally := range h {
+		log.Infof("History stub %s for %s: %d, e.g. %s",
+			stub, address, tally.count, strings.Join(tally.samples, "; "))
+	}
 }
 
 // historyReactions are the reactions the import carries on a message, each the row

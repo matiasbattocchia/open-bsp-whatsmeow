@@ -2,6 +2,7 @@ package main
 
 import (
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -37,5 +38,24 @@ func TestHistoryStatusKeepsBothDeliveryAndMediaError(t *testing.T) {
 	errs, ok := withErr["errors"].([]string)
 	if !ok || len(errs) != 1 || errs[0] != "boom" {
 		t.Fatalf("the reason reaches status.errors verbatim: %v", withErr)
+	}
+}
+
+// Each kind of system line a history sync carries is counted, with a few of its
+// parameters as they came.
+func TestHistoryStubsTally(t *testing.T) {
+	stubs := historyStubs{}
+	add := waWeb.WebMessageInfo_GROUP_PARTICIPANT_ADD.Enum()
+	for i := range 5 {
+		stubs.note(groupID, &waWeb.WebMessageInfo{
+			MessageStubType:       add,
+			MessageStubParameters: []string{fmt.Sprintf("549110000000%d@s.whatsapp.net", i)},
+		})
+	}
+	stubs.note(anaJID, &waWeb.WebMessageInfo{})
+	tally := stubs[*add]
+	if len(stubs) != 1 || tally.count != 5 || len(tally.samples) != STUB_SAMPLES ||
+		tally.samples[0] != `g.us ["5491100000000@s.whatsapp.net"]` {
+		t.Fatalf("stubs = %+v", tally)
 	}
 }

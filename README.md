@@ -48,7 +48,6 @@ open-bsp-whatsmeow ─►  whatsapp-web-webhook     (inbound messages)   │
 | `BRIDGE_TOKEN`  | yes      | Shared bearer token (must match `WHATSAPP_WEB_TOKEN` in OpenBSP) |
 | `LISTEN_ADDR`   | no       | Default `:$PORT` (PaaS convention) or `:8081`            |
 | `LOG_LEVEL`     | no       | Default `INFO`                                           |
-| `LINK_EVENTS`   | no       | `true` also posts a paired session's link state to the management function: `disconnected` when its socket drops, `connected` when whatsmeow has it back. A pairing's `connected` carries `extra.device_jid`; a reconnect's carries none. Default `false`. OpenBSP takes a reconnect only to lift a `replaced` or `outdated` issue and reads nothing of `disconnected`, so it is safe on |
 | `HISTORY_DAYS`  | no       | How many days of history a pairing that names no range asks the phone for, as a full sync. Default `60`. The request rides the pairing, so a number already paired keeps what it got |
 
 OpenBSP side (`supabase/functions/.env`): set `WHATSAPP_WEB_URL` to this
@@ -215,8 +214,9 @@ Working end to end:
   (`logged_out`) notification to management, and `temporary_ban`,
   `client_outdated` (WhatsApp refuses this whatsmeow) and `replaced` (another
   connection took the session over, said two minutes later so a deploy's
-  overlap is not taken for one); link state (`disconnected` / `connected`)
-  too, with `LINK_EVENTS`
+  overlap is not taken for one); and link state: `disconnected` when a
+  socket drops, `connected` when whatsmeow has it back — a pairing's
+  `connected` carries `extra.device_jid`, a reconnect's none
 - An app-state collection that fails its checksum — the account's archive,
   mute, pin and label changes stop syncing — is fetched whole again, at most
   once an hour, and syncs from there

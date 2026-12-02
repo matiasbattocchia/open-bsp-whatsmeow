@@ -30,17 +30,14 @@ type OpenBSP struct {
 	// kilobytes, so they get their own client and a deadline per request
 	// instead of one flat Timeout that has to suit both.
 	mediaHTTP *http.Client
-	// The receiver takes link-state events (Config.LinkEvents).
-	LinkEvents bool
 }
 
 func NewOpenBSP(cfg *Config) *OpenBSP {
 	return &OpenBSP{
-		baseURL:    cfg.OpenBSPURL,
-		token:      cfg.BridgeToken,
-		http:       &http.Client{Timeout: 30 * time.Second},
-		mediaHTTP:  &http.Client{},
-		LinkEvents: cfg.LinkEvents,
+		baseURL:   cfg.OpenBSPURL,
+		token:     cfg.BridgeToken,
+		http:      &http.Client{Timeout: 30 * time.Second},
+		mediaHTTP: &http.Client{},
 	}
 }
 
@@ -539,11 +536,12 @@ func (o *OpenBSP) UploadMedia(organizationAddress, name, mimeType string, data [
 
 // SessionEvent notifies whatsapp-web-management of a lifecycle change; the
 // management function owns all onboarding-related DB writes. `connected` is
-// posted on pairing and, with LinkEvents, on every reconnect; `disconnected`
-// only with LinkEvents; `temporary_ban` when WhatsApp bars the number for a
-// while (extra: code, expire in seconds when it says); `replaced` when another
-// connection took the session over; `client_outdated` when WhatsApp refuses
-// this whatsmeow until the bridge is upgraded.
+// posted on pairing (extra.device_jid) and on every reconnect (no extra);
+// `disconnected` when a paired session's socket drops, which whatsmeow mends
+// by itself, the pair bracketing the outage; `temporary_ban` when WhatsApp
+// bars the number for a while (extra: code, expire in seconds when it says);
+// `replaced` when another connection took the session over; `client_outdated`
+// when WhatsApp refuses this whatsmeow until the bridge is upgraded.
 type SessionEvent struct {
 	Event          string `json:"event"` // connected | disconnected | logged_out | temporary_ban | replaced | client_outdated
 	OrganizationID string `json:"organization_id"`

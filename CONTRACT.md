@@ -99,7 +99,7 @@ arm automation, while a room line informs and wakes nobody.
 | History: edits, revokes, votes, reactions, added options, sent on their own | drops: no content, the history's copy of their message already holds them | – | – |
 | History: the reactions a message carries (`WebMessageInfo.Reactions`) | sends each as a `reaction` row, as live | stored | stored |
 | History: the votes a poll carries | used: seed the tally a later vote reports | – | – |
-| History: system lines (`WebMessageInfo` stubs: joins, renames, number and security-code changes) | drops, **gap**: read as an empty envelope | – | – |
+| History: system lines (`WebMessageInfo` stubs: joins, renames, number and security-code changes) | drops, **gap**: read as an empty envelope; each kind logged with a few of its parameters, for the mapping to come | – | – |
 
 ## Message fields
 
@@ -179,8 +179,8 @@ What the bridge takes from these events and does not send:
 | Word | Bridge | OpenBSP | liquen |
 |---|---|---|---|
 | `connected` on pairing | sends | used: the account connected | used: `connected` |
-| `connected` on a reconnect (no `device_jid`) | sends with `LINK_EVENTS` | used: lifts a `replaced` or `outdated` issue, nothing else, and not while another organization has the number connected | used: `connected` |
-| `disconnected` | sends with `LINK_EVENTS` | ignored: whatsmeow reconnects by itself | used: `unavailable` |
+| `connected` on a reconnect (no `device_jid`) | sends | used: lifts a `replaced` or `outdated` issue, nothing else, and not while another organization has the number connected | used: `connected` |
+| `disconnected` | sends | ignored: whatsmeow reconnects by itself | used: `unavailable` |
 | `logged_out` | sends | used: disconnected, with an issue | used: `signed_out` |
 | `temporary_ban` | sends | used: disconnected, with an issue | used: `suspended` |
 | `replaced` (`StreamReplaced`), two minutes later, unless the process ended or reconnected | sends | used: disconnected, with the issue `replaced` | used: `unavailable` |
