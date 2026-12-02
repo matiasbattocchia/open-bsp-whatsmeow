@@ -1020,6 +1020,11 @@ func (m *Manager) handleMessage(session *Session, evt *events.Message) {
 			m.log.Warnf("Skipping vote %s on a poll never seen", evt.Info.ID)
 			return
 		}
+		// An album only announces how many photos and videos follow; each of them
+		// arrives as its own message, so the announcement has nothing to add.
+		if evt.Message.GetAlbumMessage() != nil {
+			return
+		}
 		// Everything else reaches the consumer as what it is: a message arrived that
 		// the bridge cannot read, named by the fields it carries, so its reader knows
 		// something was said instead of hearing silence.
