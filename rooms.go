@@ -13,10 +13,11 @@ import (
 )
 
 // A room's line is what a chat says about itself rather than in it: a group's
-// change (groups.go), a call, the disappearing timer of a direct chat, a group's
-// picture, and how the account's own app shows the chat — archived, muted,
-// pinned, read, cleared, deleted, labelled, locked, a favorite, its peer
-// blocked. Each rides the batch's rooms feed (WebhookRoom).
+// change (groups.go), a call, a message pinned for everyone in it, the
+// disappearing timer of a direct chat, a group's picture, and how the account's
+// own app shows the chat — archived, muted, pinned, read, cleared, deleted,
+// labelled, locked, a favorite, its peer blocked. Each rides the batch's rooms
+// feed (WebhookRoom).
 //
 // The account's own view comes from app state: the phone changes a chat, and
 // the change syncs to this device as a mutation. A pairing's first full sync is
@@ -216,6 +217,43 @@ func disappearingChange(session *Session, evt *events.Message, pm *waE2E.Protoco
 		Disappearing: &timer,
 		Timestamp:    changedAt(evt.Info.Timestamp).Format(time.RFC3339),
 	}, true
+}
+
+// pinChange is a message pinned in the chat for everyone in it, or unpinned, by
+// whoever did it. The pin names its message in the pinner's frame, as a reaction
+// does, and lasts as long as the pinner chose, said in the envelope's context.
+func pinChange(session *Session, evt *events.Message, pin *waE2E.PinInChatMessage) (room WebhookRoom, ok bool) {
+	var pinned bool
+	switch pin.GetType() {
+	case waE2E.PinInChatMessage_PIN_FOR_ALL:
+		pinned = true
+	case waE2E.PinInChatMessage_UNPIN_FOR_ALL:
+	default:
+		return room, false
+	}
+	key := pin.GetKey()
+	by := personOf(session, evt.Info.Sender, evt.Info.SenderAlt, evt.Info.PushName)
+	if evt.Info.IsFromMe {
+		by = groupMember{Address: session.Address}
+	}
+	room = WebhookRoom{
+		Address: conversationAddressFor(session, evt.Info.MessageSource),
+		By:      &by,
+		Pinned:  &pinned,
+		Message: externalID(
+			session.Address, chatSegment(session, evt.Info.MessageSource),
+			keySender(
+				session, evt.Info.MessageSource, authorSegment(session, evt.Info),
+				key.GetFromMe(), key.GetParticipant(),
+			),
+			key.GetID(),
+		),
+		Timestamp: changedAt(evt.Info.Timestamp).Format(time.RFC3339),
+	}
+	if seconds := evt.Message.GetMessageContextInfo().GetMessageAddOnDurationInSecs(); pinned && seconds > 0 {
+		room.Until = changedAt(evt.Info.Timestamp).Add(time.Duration(seconds) * time.Second).Format(time.RFC3339)
+	}
+	return room, true
 }
 
 // callKind reads an offer's media: a video call offers a video stream beside

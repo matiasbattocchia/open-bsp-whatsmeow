@@ -8,8 +8,7 @@ README's HTTP API.
 
 The tables below are the reference. A change to what the bridge posts, or to
 what a consumer does with it, changes its row in the same commit. A cell marked
-**gap** breaks one of the rules below; [PLAN.md](PLAN.md) says how each one
-closes, by the item in parentheses.
+**gap** breaks one of the rules below.
 
 ## The wire
 
@@ -67,34 +66,37 @@ arm automation, while a room line informs and wakes nobody.
 | Item | Bridge | OpenBSP | liquen |
 |---|---|---|---|
 | Text (`conversation`, `extendedTextMessage`; a press on a bot's button reads as its option) | sends `text` | stored | stored |
-| Image, audio, video, document, sticker | sends `file`, bytes through `/media` | stored | stored |
+| Image, audio, video, video note (`ptvMessage`, a video), document, sticker | sends `file`, bytes through `/media` | stored | stored |
 | A medium whose bytes did not land (failed download or upload; every medium in history) | sends `media_placeholder`, the reason in `status` | stored | stored |
 | Reaction (`reactionMessage`, `encReactionMessage`) | sends `reaction`, `re_message_id` its target | stored | stored |
 | Location | sends `location` | stored | stored |
 | Contact cards | sends `contacts` | stored | stored |
 | Poll (V1–V3, V5, V6) | sends `poll` | stored | stored |
 | Vote on a poll the bridge saw | sends `poll_vote` with the tally | stored | stored |
+| Vote on a poll the bridge never saw | sends `unsupported` `pollUpdate`, `re_message_id` the poll | stored | stored |
+| Option added to a poll (`pollAddOptionMessage`, plain or secret-encrypted) | used: kept on the poll; the next vote's tally lists it | – | – |
+| Order (`orderMessage`) | sends `order`, its items fetched with the order's token; `unsupported` `order` when they cannot be | stored | stored |
+| Group invitation (`groupInviteMessage`) | sends `group_invite`, the caption as text | stored | stored |
 | A bot's buttons or list | sends `interactive` | stored | stored |
+| A wrapped message (`spoilerMessage`, `groupStatusMessageV2`, `groupStatusMentionMessage`, `botForwardedMessage`, any `FutureProofMessage` it is all of) | sends what it wraps | as that | as that |
+| Pin (`pinInChatMessage`) | sends a room line (below) | – | – |
 | Post in a channel the account runs | sends, as the account's own | stored | stored |
 | Message through a broadcast list | sends, at the list's address | stored | stored, in the direct chat with its author |
 | Status (`status@broadcast`) | drops: not a conversation | – | – |
 | Post in a channel the account only follows | drops: not a conversation | – | – |
-| Sender key distribution, alone | drops: no content | – | – |
-| Album announcement (`albumMessage`) | drops: no content | – | – |
+| Sender key distribution, alone; an empty envelope | drops: no content | – | – |
+| Album announcement (`albumMessage`) | drops: no content, its photos are the messages | – | – |
+| `keepInChatMessage`, `messageHistoryNotice`, `messageHistoryBundle` | drops: no content | – | – |
+| A copy of a message already posted (HD upload, motion photo's video), a piece of another (`eventCoverImage`, `pollCreationOptionImageMessage`) | drops: no content of its own | – | – |
 | Protocol messages other than edit, revoke and timer (key shares, sync notices) | drops: no content | – | – |
-| Any other message field | sends `unsupported` `{fields}`, **gap**: names fields, not the kind (B1) | stored | stored |
-| … `pinInChatMessage` | as above, **gap**: a room line (B4) | | |
-| … `keepInChatMessage`, `messageHistoryNotice`, `messageHistoryBundle` | as above, **gap**: no content (B3) | | |
-| … `groupStatusMessageV2`, `groupStatusMentionMessage`, `associatedChildMessage`, `botForwardedMessage` | as above, **gap**: wrappers (B2) | | |
-| … `ptvMessage` | as above, **gap**: a video (B2) | | |
-| … `orderMessage` | as above, **gap**: an `order` (B2) | | |
-| … `groupInviteMessage` | as above, **gap**: a `group_invite` (B2) | | |
-| A message that does not decrypt (`UndecryptableMessage`) | **gap**: not taken (B6) | – | – |
-| Vote on a poll the bridge never saw | drops, **gap**: unreadable is no reason (B9) | – | – |
-| History: a message the bridge cannot read | drops, **gap**: live sends `unsupported` (B1) | – | – |
-| History: edits and revokes | drops: no content, the copy is already edited or deleted | – | – |
-| History: votes | used: seed the tally a later vote reports | – | – |
-| History: reactions | drops, **gap**: `WebMessageInfo.Reactions` unread (B9) | – | – |
+| Any other message field | sends `unsupported`, `type` its kind (`placeholder`, `richResponse`, …) | stored | stored |
+| A message that does not decrypt (`UndecryptableMessage`) | asked again of the sender and the phone; after a minute sends `unsupported` `undecryptable` under its id, which its content replaces (`data: null`) if it comes | stored | stored |
+| … a view-once medium, never sent to linked devices | sends `unsupported` `viewOnce` at once | stored | stored |
+| … a failure WhatsApp's apps hide (`DecryptFailHide`) | drops: no content of its own | – | – |
+| History: everything above | as live, but no medium's bytes | | |
+| History: edits, revokes, votes, reactions, added options, sent on their own | drops: no content, the history's copy of their message already holds them | – | – |
+| History: the reactions a message carries (`WebMessageInfo.Reactions`) | sends each as a `reaction` row, as live | stored | stored |
+| History: the votes a poll carries | used: seed the tally a later vote reports | – | – |
 
 ## Message fields
 
@@ -118,11 +120,13 @@ The bridge sends each field when it knows it.
 | Item | Bridge | OpenBSP | liquen |
 |---|---|---|---|
 | Edit (`MESSAGE_EDIT`, plain or secret-encrypted) | sends `edits` | used: the original's `content.text` and `status.edited`, a row of its own when the original never arrived; `external_id`, marks and facts ignored; **gap**: `mentions` lost (O4) | stored, its own line |
-| Edit whose new content has no text | drops, **gap** (B9) | – | – |
+| Edit the bridge cannot read: new content with no text, or a secret it cannot open | sends `unsupported` `edit` under its own id, `re_message_id` the original, as the Cloud API does | stored | stored |
+| Secret-encrypted edit of an event or a poll | sends `unsupported` `edit`, `re_message_id` the original | stored | stored |
+| Any other secret-encrypted change (a scheduled message, …) | sends `unsupported` `secretEncrypted`, `re_message_id` the original | stored | stored |
 | Revoke | sends `revokes` | used: the original's `status.deleted`; `external_id`, chat and sender ignored | stored, its own line |
 | Receipt: delivered, read, read-self | sends `statuses` | used: merged into the row's `status` | used: merged into the line's status |
-| Receipt: played and the rest | drops, **gap** (B9) | – | – |
-| Secret-encrypted edit of an event or a poll, a poll's added option, a scheduled message | drops, **gap** (B9) | – | – |
+| Receipt: played, played-self (a voice note heard, a view-once medium opened) | sends `statuses`, `played` | used: merged into the row's `status` | **gap**: read no further than `read` (L7) |
+| Receipt: retry, sender, server-error, inactive, peer_msg, hist_sync | drops: no content, the devices' own bookkeeping | – | – |
 
 ## Room lines
 
@@ -145,7 +149,7 @@ The bridge sends every field below on `rooms`.
 | `muted`, `archived`: the chat's marks on any other line | | ignored, **gap** (O1) | stored, the line's marks |
 | `members`, `admin`, `community` | the group's cached facts | ignored | stored with a change; **gap** on a line with none (L5) |
 | `timestamp` | | ignored | the line's time |
-| A pinned message | `pinInChatMessage` | **gap**: sent as content (B4) | |
+| `pinned`, `message`, `until`: a message pinned for everyone, or unpinned | `pinInChatMessage` | ignored | **gap**: dropped, the line says nothing `mapRoom` reads (L3) |
 
 What the bridge takes from these events and does not send:
 
@@ -173,20 +177,26 @@ What the bridge takes from these events and does not send:
 | `disconnected` | sends with `LINK_EVENTS` | **gap**: refused with a 400 (O2) | used: `unavailable` |
 | `logged_out` | sends | used: disconnected, with an issue | used: `signed_out` |
 | `temporary_ban` | sends | used: disconnected, with an issue | used: `suspended` |
-| `replaced` (`StreamReplaced`) | **gap**: not sent (B6) | – | – |
-| `client_outdated` (`ClientOutdated`) | **gap**: not sent (B6) | – | – |
+| `replaced` (`StreamReplaced`), two minutes later, unless the process ended or reconnected | sends | **gap**: refused with a 400 (O2) | **gap**: refused with a 400 (L2) |
+| `client_outdated` (`ClientOutdated`), once a process | sends | **gap**: refused with a 400 (O2) | **gap**: refused with a 400 (L2) |
 | A word the consumer does not know | | **gap**: refused with a 400 (O2) | **gap**: refused with a 400 (L2) |
+
+## whatsmeow events the bridge takes with nothing to post
+
+| Event | What the bridge does |
+|---|---|
+| `AppStateSyncError` | fetches the collection whole, at most once an hour; the snapshot posts no line |
+| `LabelEdit` | keeps the label's name for later `labels` |
+| `NewsletterJoin`, `NewsletterLeave` | keeps which channels the account runs |
+| `OfflineSyncPreview`, `OfflineSyncCompleted` | holds the offline queue and posts it as one batch |
 
 ## whatsmeow events the bridge does not take
 
 | Event | What it is | |
 |---|---|---|
-| `UndecryptableMessage` | a message that did not decrypt | **gap** (B6) |
-| `StreamReplaced`, `ClientOutdated` | the session taken over; whatsmeow too old for WhatsApp | **gap** (B6) |
-| `AppStateSyncError` | a collection failed its checksum; no wire item, the bridge recovers | **gap** (B5) |
 | `MediaRetry` | a sender's phone uploaded an expired medium again | later (B7) |
 | `PushName`, `BusinessName`, `UserAbout` | names and about text; pushnames already ride messages | later (B7) |
 | `Presence` | online and last seen; needs a subscription per contact | open |
 | `Star`, `DeleteForMe` | the account's own view of a message | open |
 | `IdentityChange` | a contact's keys changed | open |
-| Pairing, QR, keep-alive, offline sync | the bridge's own work | no wire item |
+| Pairing, QR, keep-alive | the bridge's own work | no wire item |

@@ -6,9 +6,11 @@ import (
 	"encoding/hex"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"go.mau.fi/whatsmeow"
+	"go.mau.fi/whatsmeow/appstate"
 	"go.mau.fi/whatsmeow/store"
 	"go.mau.fi/whatsmeow/types"
 	waLog "go.mau.fi/whatsmeow/util/log"
@@ -85,6 +87,19 @@ type Session struct {
 	// The history its pairing asked the phone for (historyask.go): what the
 	// history handler posts.
 	history HistoryAsk
+
+	// Messages that failed to decrypt and may yet come back, and those whose
+	// placeholder was posted (undecryptable.go).
+	decryptMu    sync.Mutex
+	awaiting     map[string]*time.Timer
+	placeholders map[string]time.Time
+
+	// When each app-state collection was last fetched whole (appstate.go).
+	recoverMu sync.Mutex
+	recovered map[appstate.WAPatchName]time.Time
+
+	// WhatsApp refused this session's client as outdated, and the receiver heard.
+	outdated atomic.Bool
 }
 
 // noteGroup keeps what a read of a group says: its subject, the namespace it
@@ -390,8 +405,16 @@ func (m *Manager) watchForResume() {
 	}
 }
 
+// newClient is a session's whatsmeow client. A message that does not decrypt is
+// asked of the account's own phone too, whose copy arrives as the message itself.
+func newClient(device *store.Device, log waLog.Logger) *whatsmeow.Client {
+	client := whatsmeow.NewClient(device, log)
+	client.AutomaticMessageRerequestFromPhone = true
+	return client
+}
+
 func (m *Manager) register(device *store.Device, mapping *SessionMapping) *Session {
-	client := whatsmeow.NewClient(device, m.log.Sub("client/"+mapping.Address))
+	client := newClient(device, m.log.Sub("client/"+mapping.Address))
 	session := &Session{
 		Client:         client,
 		DeviceJID:      mapping.DeviceJID,
@@ -479,7 +502,7 @@ func (m *Manager) CreateSession(
 ) (*PairingState, error) {
 	device := m.store.Container.NewDevice()
 	session := &Session{
-		Client:         whatsmeow.NewClient(device, m.log.Sub("client/pairing")),
+		Client:         newClient(device, m.log.Sub("client/pairing")),
 		OrganizationID: organizationID,
 		AgentID:        agentID,
 		WebhookURL:     webhookURL,

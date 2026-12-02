@@ -141,12 +141,15 @@ services:
 
 ## Status / TODO (v0)
 
+What the bridge posts, and what each consumer does with it, is in
+[CONTRACT.md](CONTRACT.md).
+
 Working end to end:
 
 - Text messages in/out (echoes included: phone-sent messages become
   outgoing rows, bridge-sent ones dedupe on `external_id`)
-- Media in/out (image, audio, video, document, sticker). Inbound:
-  `DownloadAny()` (fetch+decrypt) → webhook `/media` → FilePart with the
+- Media in/out (image, audio, video, document, sticker; a video note in is a
+  video). Inbound: `Download()` (fetch+decrypt) → webhook `/media` → FilePart with the
   returned `internal://` URI; on failure the message is preserved with an
   error status. Outbound: GET the signed `media_url` from the dispatcher →
   `Upload()` (encrypt+push to WhatsApp CDN) → per-kind protobuf, enforcing
@@ -157,7 +160,15 @@ Working end to end:
   `selectable_count`, 0 = any number) and `poll_vote` (`question`, `selected`,
   `re_message_id` the poll; each replaces the voter's last, empty =
   withdrawn). A vote reads only on a poll the bridge saw: its choices are
-  hashes, matched against the options kept in `bridge_polls`
+  hashes, matched against the options kept in `bridge_polls`, which also keep
+  an option added later. A vote on a poll it never saw is `unsupported`
+  `pollUpdate`, its `re_message_id` the poll
+- Orders in — DataPart kind `order`, the Cloud API's shape (`catalog_id`,
+  `product_items` with `product_retailer_id`, `name`, `quantity`,
+  `item_price`, `currency`; `text`, the buyer's note), its items fetched with
+  the order's token
+- Group invitations in — DataPart kind `group_invite` (`group`, `name`,
+  `code`, `expires`), the caption as its text
 - A bot's choices in, and presses out — reply buttons, lists, native-flow
   buttons and template quick replies read as DataPart kind `interactive` (the
   body as its text; `form`, `header`, `footer`, `button`, `options` each with
@@ -166,10 +177,19 @@ Working end to end:
   names an option by title or id goes out as the response that form expects
   (buttons, list, native-flow or template reply); naming none of its options
   is a 422 that lists them
-- A message the bridge cannot read arrives as DataPart kind `unsupported`
-  (`fields`, the protobuf fields it carried) instead of being dropped
+- A message the bridge cannot read arrives as DataPart kind `unsupported`,
+  `data.type` its kind (`placeholder`, `richResponse`, …) instead of being
+  dropped. Whatever wraps a message — a spoiler, a status mention, a group's
+  status — is taken off, and the message reads as what it wraps. A change to
+  an earlier message the bridge cannot read is `unsupported` with
+  `re_message_id` that message: `edit` for an edit (as the Cloud API sends
+  one), `secretEncrypted` for anything else. A message that does not decrypt
+  is asked again, of the sender and of the account's phone; one that has not
+  come back after a minute is `unsupported` `undecryptable` under its own id,
+  which its content replaces if it comes later (`viewOnce` at once for a
+  view-once medium, which linked devices never get)
 - Replies (`re_message_id` ↔ quoted message) in/out; edits and revokes in
-- Delivery/read receipts in; read receipts + typing indicators out
+- Delivery/read/played receipts in; read receipts + typing indicators out
   (`MarkRead`, `SendChatPresence`)
 - Typing in: each chat state the session hears is a `typing` entry of the
   batch (`conversation_address`, `sender_address`, `state` composing or
@@ -180,8 +200,14 @@ Working end to end:
   stops notifying new messages
 - Contact pushnames
 - QR + phone-code pairing with rotation polling, logout, session-death
-  (`logged_out`) notification to management; link state (`disconnected` /
-  `connected`) too, with `LINK_EVENTS`
+  (`logged_out`) notification to management, and `temporary_ban`,
+  `client_outdated` (WhatsApp refuses this whatsmeow) and `replaced` (another
+  connection took the session over, said two minutes later so a deploy's
+  overlap is not taken for one); link state (`disconnected` / `connected`)
+  too, with `LINK_EVENTS`
+- An app-state collection that fails its checksum — the account's archive,
+  mute, pin and label changes stop syncing — is fetched whole again, at most
+  once an hour, and syncs from there
 
 Parity notes vs the `whatsapp` (Cloud API) service:
 
@@ -212,7 +238,8 @@ Parity notes vs the `whatsapp` (Cloud API) service:
 - History media is imported as metadata only (old media is frequently gone
   from WhatsApp's CDN): FileParts without a URI render as unavailable
   attachments. History rows always carry explicit final statuses — never
-  `pending`, which is OpenBSP's automation gate.
+  `pending`, which is OpenBSP's automation gate. A message's reactions come
+  with it, each its own row as live.
 - A LID-only peer — one the store has no phone mapping for — is addressed as
   its full JID, `<lid>@lid`, wherever an address is canonical digits otherwise
   (conversation_address, sender_address, mentions, members, external id
@@ -245,6 +272,8 @@ it (canonical digits; absent when WhatsApp itself did, and on the account's own
   read. The account's own arrival is one too: added to a group, it alone
   joined; a group made with it in, created, `by` its creator.
 - A direct chat's `disappearing` timer, by whoever set it.
+- `pinned`: a message pinned for everyone in the chat (`false`, unpinned),
+  `message` its external id, `until` when the pin lapses, `by` who pinned it.
 - `call: {state, kind, seconds}`: a call offered to the account is one line
   when it is over, `ended` (seconds from its answer), `missed` or `rejected`;
   a group call is `started` when it is offered.

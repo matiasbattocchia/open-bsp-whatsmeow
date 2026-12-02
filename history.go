@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"time"
 
 	"go.mau.fi/whatsmeow/proto/waWeb"
@@ -98,20 +99,36 @@ func (m *Manager) handleHistorySync(session *Session, evt *events.HistorySync) {
 				parsed.Info.IsFromMe = true
 			}
 
-			// Protocol messages, reactions and votes reference other rows;
-			// edits and revokes are already reflected in the history content,
-			// and standalone reaction or vote rows would be noise.
+			parsed.Message, _ = unwrap(parsed.Message)
+
+			// Changes to other messages are already in the history's copy of them:
+			// edits and revokes in their content, votes and reactions on the message
+			// they land on (seedVotes, historyReactions), an added option in its poll.
 			if parsed.Message.GetProtocolMessage() != nil ||
+				parsed.Message.GetSecretEncryptedMessage() != nil ||
 				parsed.Message.GetReactionMessage() != nil ||
-				parsed.Message.GetPollUpdateMessage() != nil {
+				parsed.Message.GetEncReactionMessage() != nil ||
+				parsed.Message.GetPollUpdateMessage() != nil ||
+				parsed.Message.GetPollAddOptionMessage() != nil {
+				skipped++
+				continue
+			}
+
+			if pin := parsed.Message.GetPinInChatMessage(); pin != nil {
+				if room, ok := pinChange(session, parsed, pin); ok {
+					pending.Rooms = append(pending.Rooms, room)
+				}
+				continue
+			}
+
+			if saysNothing(parsed.Message) != "" {
 				skipped++
 				continue
 			}
 
 			content, mediaErr := m.buildContent(session, parsed, false)
 			if content == nil {
-				skipped++
-				continue
+				content = unsupportedPart(kindOf(parsed.Message))
 			}
 
 			senderSegment := authorSegment(session, parsed.Info)
@@ -167,6 +184,7 @@ func (m *Manager) handleHistorySync(session *Session, evt *events.HistorySync) {
 			}
 
 			pending.Messages = append(pending.Messages, message)
+			pending.Messages = append(pending.Messages, historyReactions(session, parsed, webMsg, message)...)
 			imported++
 			if len(pending.Messages) >= historyBatchSize {
 				flush()
@@ -197,6 +215,70 @@ func (m *Manager) handleHistorySync(session *Session, evt *events.HistorySync) {
 
 	m.log.Infof("History sync (%s) for %s done: %d imported, %d skipped",
 		syncType, session.Address, imported, skipped)
+}
+
+// historyReactions are the reactions the import carries on a message, each the row
+// a live one is: its own id from its own key, read in the account's frame, as
+// votes are (seedVotes), and target the message they land on.
+func historyReactions(
+	session *Session, parsed *events.Message, webMsg *waWeb.WebMessageInfo, target WebhookMessage,
+) []WebhookMessage {
+	source := parsed.Info.MessageSource
+	var rows []WebhookMessage
+	for _, reaction := range webMsg.GetReactions() {
+		emoji := reaction.GetText()
+		key := reaction.GetKey()
+		if emoji == "" || key.GetID() == "" {
+			continue
+		}
+		var reactor string
+		switch {
+		case key.GetFromMe():
+			reactor = session.Address
+		case key.GetParticipant() != "":
+			jid, err := types.ParseJID(key.GetParticipant())
+			if err != nil {
+				continue
+			}
+			reactor = canonicalUser(session, jid, types.JID{})
+		case !source.IsGroup:
+			reactor = chatSegment(session, source)
+		default:
+			continue
+		}
+		data, err := json.Marshal(map[string]any{"action": "added", "name": emoji, "unicode": emoji})
+		if err != nil {
+			continue
+		}
+		at := parsed.Info.Timestamp
+		if sent := reaction.GetSenderTimestampMS(); sent > 0 {
+			at = time.UnixMilli(sent)
+		}
+		timestamp := at.UTC().Format(time.RFC3339)
+		row := WebhookMessage{
+			ExternalID:          externalID(session.Address, chatSegment(session, source), reactor, key.GetID()),
+			ConversationAddress: target.ConversationAddress,
+			SenderAddress:       reactor,
+			ConversationName:    target.ConversationName,
+			Content: MessageContent{
+				Version: "1", Type: "data", Kind: "reaction", Data: data,
+				ReMessageID: target.ExternalID,
+			},
+			Status:                map[string]any{"read": timestamp},
+			Timestamp:             timestamp,
+			ConversationMembers:   target.ConversationMembers,
+			ConversationAdmin:     target.ConversationAdmin,
+			ConversationCommunity: target.ConversationCommunity,
+		}
+		if key.GetFromMe() {
+			row.Status = map[string]any{"sent": timestamp}
+			row.SenderName = ownName(session)
+		} else if session.Client != nil && session.Client.Store != nil {
+			row.SenderName, row.SenderSaved = contactName(session, reactor, "")
+		}
+		rows = append(rows, row)
+	}
+	return rows
 }
 
 // historyStatus maps a history message to its explicit final status.

@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -301,6 +302,26 @@ func (s *Store) GetPoll(ctx context.Context, externalID string) (*PollData, erro
 		return nil, err
 	}
 	return &poll, nil
+}
+
+// AddPollOption appends option to the poll kept under externalID, answering
+// whether the bridge keeps such a poll. An option the poll has is kept once.
+func (s *Store) AddPollOption(ctx context.Context, externalID, option string) (bool, error) {
+	poll, err := s.GetPoll(ctx, externalID)
+	if err != nil || poll == nil {
+		return false, err
+	}
+	if slices.Contains(poll.Options, option) {
+		return true, nil
+	}
+	options, err := json.Marshal(append(poll.Options, option))
+	if err != nil {
+		return false, err
+	}
+	_, err = s.DB.ExecContext(ctx, `
+		update bridge_polls set options = $2 where external_id = $1`,
+		externalID, string(options))
+	return err == nil, err
 }
 
 // SaveInteractive keeps the choices a message offered (InteractiveData as JSON).

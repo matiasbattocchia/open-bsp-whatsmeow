@@ -8,6 +8,8 @@ import (
 	"strings"
 	"time"
 
+	"go.mau.fi/whatsmeow"
+	"go.mau.fi/whatsmeow/proto/waCommon"
 	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
@@ -87,6 +89,34 @@ func (m *Manager) handleEvent(session *Session, evt any) {
 		}); err != nil {
 			m.log.Errorf("Notify temporary_ban for %s failed: %v", session.Address, err)
 		}
+
+	case *events.ClientOutdated:
+		// WhatsApp refuses this whatsmeow: no dial takes until the bridge is upgraded.
+		m.log.Errorf("WhatsApp refused %s: the client is outdated", session.Address)
+		if session.Address != "" && session.outdated.CompareAndSwap(false, true) {
+			m.postSessionEvent(session, "client_outdated", nil)
+		}
+
+	case *events.StreamReplaced:
+		// Another connection took the session over, and whatsmeow leaves it to it. A
+		// deploy does this too — the new container connects before the old one stops,
+		// and the old one hears this after the new one said the account was up — so
+		// it is said only once the process has outlived the overlap.
+		m.log.Warnf("Session %s was taken over by another connection", session.Address)
+		if session.Address != "" {
+			time.AfterFunc(REPLACED_GRACE, func() {
+				if session.Client.IsConnected() {
+					return
+				}
+				m.postSessionEvent(session, "replaced", nil)
+			})
+		}
+
+	case *events.UndecryptableMessage:
+		m.handleUndecryptable(session, v)
+
+	case *events.AppStateSyncError:
+		m.recoverAppState(session, v)
 
 	case *events.OfflineSyncPreview:
 		if v.Messages > 0 {
@@ -168,6 +198,24 @@ func (m *Manager) handleEvent(session *Session, evt any) {
 		// Runs in its own goroutine: a sync can carry thousands of messages
 		// and must not block the event loop.
 		go m.handleHistorySync(session, v)
+	}
+}
+
+// REPLACED_GRACE is how long a process that lost its session to another
+// connection waits before saying so: longer than a deploy keeps the old container
+// beside the new one.
+const REPLACED_GRACE = 2 * time.Minute
+
+// postSessionEvent tells the receiver's management function of a session's state.
+func (m *Manager) postSessionEvent(session *Session, event string, extra map[string]any) {
+	if err := session.receiver.PostSessionEvent(SessionEvent{
+		Event:          event,
+		OrganizationID: session.OrganizationID,
+		Address:        session.Address,
+		AgentID:        session.AgentID,
+		Extra:          extra,
+	}); err != nil {
+		m.log.Errorf("Notify %s for %s failed: %v", event, session.Address, err)
 	}
 }
 
@@ -348,31 +396,36 @@ func chatMarks(session *Session, chat types.JID, now time.Time) (muted, archived
 }
 
 // mediaKinds maps a detected media message to the FilePart metadata OpenBSP
-// expects; the actual bytes are resolved separately via DownloadAny.
+// expects; the bytes are fetched separately, from source.
 type inboundMedia struct {
 	kind    string
 	mime    string
 	name    string
 	caption string
+	source  whatsmeow.DownloadableMessage
 }
 
 func inboundMediaInfo(msg *waE2E.Message) *inboundMedia {
 	switch {
 	case msg.GetImageMessage() != nil:
 		img := msg.GetImageMessage()
-		return &inboundMedia{kind: "image", mime: img.GetMimetype(), caption: img.GetCaption()}
+		return &inboundMedia{kind: "image", mime: img.GetMimetype(), caption: img.GetCaption(), source: img}
 	case msg.GetAudioMessage() != nil:
 		aud := msg.GetAudioMessage()
-		return &inboundMedia{kind: "audio", mime: aud.GetMimetype()}
+		return &inboundMedia{kind: "audio", mime: aud.GetMimetype(), source: aud}
 	case msg.GetVideoMessage() != nil:
 		vid := msg.GetVideoMessage()
-		return &inboundMedia{kind: "video", mime: vid.GetMimetype(), caption: vid.GetCaption()}
+		return &inboundMedia{kind: "video", mime: vid.GetMimetype(), caption: vid.GetCaption(), source: vid}
+	case msg.GetPtvMessage() != nil:
+		// a video note, the round video recorded in the chat: a video to every reader
+		ptv := msg.GetPtvMessage()
+		return &inboundMedia{kind: "video", mime: ptv.GetMimetype(), caption: ptv.GetCaption(), source: ptv}
 	case msg.GetDocumentMessage() != nil:
 		doc := msg.GetDocumentMessage()
-		return &inboundMedia{kind: "document", mime: doc.GetMimetype(), name: doc.GetFileName(), caption: doc.GetCaption()}
+		return &inboundMedia{kind: "document", mime: doc.GetMimetype(), name: doc.GetFileName(), caption: doc.GetCaption(), source: doc}
 	case msg.GetStickerMessage() != nil:
 		stk := msg.GetStickerMessage()
-		return &inboundMedia{kind: "sticker", mime: stk.GetMimetype()}
+		return &inboundMedia{kind: "sticker", mime: stk.GetMimetype(), source: stk}
 	}
 	return nil
 }
@@ -422,6 +475,7 @@ func contextInfos(msg *waE2E.Message) []*waE2E.ContextInfo {
 		msg.GetImageMessage().GetContextInfo(),
 		msg.GetAudioMessage().GetContextInfo(),
 		msg.GetVideoMessage().GetContextInfo(),
+		msg.GetPtvMessage().GetContextInfo(),
 		msg.GetDocumentMessage().GetContextInfo(),
 		msg.GetStickerMessage().GetContextInfo(),
 		msg.GetLocationMessage().GetContextInfo(),
@@ -432,6 +486,8 @@ func contextInfos(msg *waE2E.Message) []*waE2E.ContextInfo {
 		msg.GetListResponseMessage().GetContextInfo(),
 		msg.GetInteractiveResponseMessage().GetContextInfo(),
 		msg.GetTemplateButtonReplyMessage().GetContextInfo(),
+		msg.GetOrderMessage().GetContextInfo(),
+		msg.GetGroupInviteMessage().GetContextInfo(),
 	}
 }
 
@@ -659,10 +715,7 @@ func (m *Manager) buildContent(session *Session, evt *events.Message, downloadMe
 	}
 
 	if update := evt.Message.GetPollUpdateMessage(); update != nil {
-		if vote := m.pollVote(session, evt, update); vote != nil {
-			return vote, nil
-		}
-		return nil, nil
+		return m.pollVote(session, evt, update), nil
 	}
 
 	if poll := pollCreation(evt.Message); poll != nil {
@@ -684,6 +737,14 @@ func (m *Manager) buildContent(session *Session, evt *events.Message, downloadMe
 		}
 		part.Text = whatsappToMarkdown(body)
 		return part, nil
+	}
+
+	if order := evt.Message.GetOrderMessage(); order != nil {
+		return m.orderPart(session, order), nil
+	}
+
+	if invite := evt.Message.GetGroupInviteMessage(); invite != nil {
+		return groupInvitePart(invite)
 	}
 
 	media := inboundMediaInfo(evt.Message)
@@ -720,7 +781,7 @@ func (m *Manager) buildContent(session *Session, evt *events.Message, downloadMe
 		return placeholder, errMediaNotImported
 	}
 
-	data, err := session.Client.DownloadAny(context.Background(), evt.Message)
+	data, err := session.Client.Download(context.Background(), media.source)
 	if err != nil {
 		return placeholder, fmt.Errorf("download media: %w", err)
 	}
@@ -848,18 +909,44 @@ func (m *Manager) editFor(
 }
 
 // handleSecretEncrypted translates the message-secret envelope — the shape WhatsApp
-// wraps an edit in, keyed to the message it edits and encrypted under that message's
-// secret. Only the client holding the original's secret can read it.
+// wraps a change to an earlier message in, keyed to that message and encrypted under
+// its secret. Only the client holding the original's secret can read it: an edit
+// reads as one, an option added to a poll is kept for the votes that pick it, and
+// any other change — an event's or a poll's edit — reaches the consumer as an
+// unsupported row pointing at the message it changes.
 func (m *Manager) handleSecretEncrypted(
 	session *Session, evt *events.Message, enc *waE2E.SecretEncryptedMessage,
 ) {
-	if enc.GetSecretEncType() != waE2E.SecretEncryptedMessage_MESSAGE_EDIT {
-		m.log.Warnf("Skipping secret-encrypted %s (%s)", evt.Info.ID, enc.GetSecretEncType())
+	key := enc.GetTargetMessageKey()
+	switch enc.GetSecretEncType() {
+	case waE2E.SecretEncryptedMessage_MESSAGE_EDIT:
+	case waE2E.SecretEncryptedMessage_POLL_ADD_OPTION:
+		opened, err := session.Client.DecryptSecretEncryptedMessage(context.Background(), evt)
+		if err != nil {
+			m.log.Errorf("Decrypt option added to a poll %s failed: %v", evt.Info.ID, err)
+			return
+		}
+		if add := opened.GetPollAddOptionMessage(); add != nil {
+			if add.GetPollCreationMessageKey().GetID() != "" {
+				key = add.GetPollCreationMessageKey()
+			}
+			m.addPollOption(session, evt, key, add.GetAddOption().GetOptionName())
+			return
+		}
+		m.postUnreadChange(session, evt, key, "secretEncrypted")
+		return
+	case waE2E.SecretEncryptedMessage_EVENT_EDIT, waE2E.SecretEncryptedMessage_POLL_EDIT:
+		m.postUnreadChange(session, evt, key, "edit")
+		return
+	default:
+		m.log.Warnf("Secret-encrypted %s is a %s", evt.Info.ID, enc.GetSecretEncType())
+		m.postUnreadChange(session, evt, key, "secretEncrypted")
 		return
 	}
 	edited, err := session.Client.DecryptSecretEncryptedMessage(context.Background(), evt)
 	if err != nil {
 		m.log.Errorf("Decrypt edit %s failed: %v", evt.Info.ID, err)
+		m.postUnreadChange(session, evt, key, "edit")
 		return
 	}
 	m.log.Debugf("Decrypted edit envelope on %s", evt.Info.ID)
@@ -867,7 +954,6 @@ func (m *Manager) handleSecretEncrypted(
 	// The envelope holds the edit proper: the protocol message the old wire shape sent
 	// in the clear, now sealed under the target's secret. Its editedMessage is the new
 	// content, and its key names the message being replaced.
-	key := enc.GetTargetMessageKey()
 	if pm := edited.GetProtocolMessage(); pm.GetType() == waE2E.ProtocolMessage_MESSAGE_EDIT {
 		edited = pm.GetEditedMessage()
 		if pm.GetKey().GetID() != "" {
@@ -890,6 +976,7 @@ func (m *Manager) handleSecretEncrypted(
 		senderAddressFor(session, evt.Info.MessageSource),
 	)
 	if edit == nil {
+		m.postUnreadChange(session, evt, key, "edit")
 		return
 	}
 	batch := WebhookBatch{OrganizationAddress: session.Address, Edits: []WebhookEdit{*edit}}
@@ -898,6 +985,24 @@ func (m *Manager) handleSecretEncrypted(
 		return
 	}
 	m.log.Infof("Queued edit of %s (%d mentions)", original, len(edit.Mentions))
+}
+
+// postUnreadChange posts a change to an earlier message that the bridge cannot
+// read as its own row: unsupported, of the kind given, pointing at the message it
+// changes — what the Cloud API does with an edit it cannot deliver. key names that
+// message in the changer's frame.
+func (m *Manager) postUnreadChange(session *Session, evt *events.Message, key *waCommon.MessageKey, kind string) {
+	m.log.Warnf("Unreadable %s %s on %s", kind, evt.Info.ID, key.GetID())
+	content := unsupportedPart(kind)
+	content.ReMessageID = externalID(
+		session.Address, chatSegment(session, evt.Info.MessageSource),
+		keySender(
+			session, evt.Info.MessageSource, authorSegment(session, evt.Info),
+			key.GetFromMe(), key.GetParticipant(),
+		),
+		key.GetID(),
+	)
+	m.postMessage(session, evt, content, nil)
 }
 
 // openReaction reads a reaction sealed under the secret of the message it lands on — the
@@ -957,6 +1062,7 @@ func (m *Manager) handleProtocolMessage(session *Session, evt *events.Message, p
 	case waE2E.ProtocolMessage_MESSAGE_EDIT:
 		edit := m.editFor(session, evt, pm.GetEditedMessage(), ownID, original, conversation, sender)
 		if edit == nil {
+			m.postUnreadChange(session, evt, key, "edit")
 			return
 		}
 		batch.Edits = append(batch.Edits, *edit)
@@ -966,6 +1072,7 @@ func (m *Manager) handleProtocolMessage(session *Session, evt *events.Message, p
 		}
 		return
 	default:
+		m.log.Debugf("Protocol message %s (%s) has no content of its own", evt.Info.ID, pm.GetType())
 		return
 	}
 
@@ -978,6 +1085,8 @@ func (m *Manager) handleMessage(session *Session, evt *events.Message) {
 	if session.Address == "" {
 		return // still pairing
 	}
+	// a message that failed to decrypt has come back: its placeholder is not needed
+	session.decrypted(evt.Info.ID)
 
 	// WhatsApp Status (stories) is no conversation — drop it. status@broadcast
 	// notably is NOT a group: GetGroupInfo on it times out and would stall the
@@ -990,6 +1099,14 @@ func (m *Manager) handleMessage(session *Session, evt *events.Message) {
 		if evt = m.channelPost(session, evt); evt == nil {
 			return
 		}
+	}
+
+	// Whatever wraps the message — a spoiler, a status mention, a group's status —
+	// it is read as what it wraps.
+	message, wrappers := unwrap(evt.Message)
+	if len(wrappers) > 0 {
+		m.log.Debugf("Message %s unwrapped from %s", evt.Info.ID, strings.Join(wrappers, " > "))
+		evt.Message = message
 	}
 
 	if pm := evt.Message.GetProtocolMessage(); pm != nil {
@@ -1008,33 +1125,41 @@ func (m *Manager) handleMessage(session *Session, evt *events.Message) {
 		}
 	}
 
+	// A pin changes the chat rather than saying something in it: the room's line.
+	if pin := evt.Message.GetPinInChatMessage(); pin != nil {
+		if room, ok := pinChange(session, evt, pin); ok {
+			m.postRoom(session, room)
+		}
+		return
+	}
+
+	if add := evt.Message.GetPollAddOptionMessage(); add != nil {
+		m.addPollOption(session, evt, add.GetPollCreationMessageKey(), add.GetAddOption().GetOptionName())
+		return
+	}
+
+	if reason := saysNothing(evt.Message); reason != "" {
+		m.log.Debugf("Message %s has no content of its own: %s", evt.Info.ID, reason)
+		return
+	}
+
 	content, mediaErr := m.buildContent(session, evt, true)
 	if content == nil {
-		// A group's sender key rides its own enc block beside the words, and that leg
-		// carries no content by design — nothing is lost when it says nothing.
-		if evt.Message.GetSenderKeyDistributionMessage() != nil {
-			return
-		}
-		// A vote on a poll the bridge never saw has nothing to say either.
-		if evt.Message.GetPollUpdateMessage() != nil {
-			m.log.Warnf("Skipping vote %s on a poll never seen", evt.Info.ID)
-			return
-		}
-		// An album only announces how many photos and videos follow; each of them
-		// arrives as its own message, so the announcement has nothing to add.
-		if evt.Message.GetAlbumMessage() != nil {
-			return
-		}
-		// Everything else reaches the consumer as what it is: a message arrived that
-		// the bridge cannot read, named by the fields it carries, so its reader knows
-		// something was said instead of hearing silence.
-		fields := fieldsOf(evt.Message)
-		m.log.Warnf("Unreadable message %s (type %s, fields: %s)", evt.Info.ID, evt.Info.Type, fields)
-		part, err := dataPart("unsupported", map[string]any{"fields": strings.Split(fields, ", ")})
-		if err != nil {
-			return
-		}
-		content = part
+		// Something was said that the bridge cannot read: the consumer hears that,
+		// and what kind of thing it was, instead of silence.
+		kind := kindOf(evt.Message)
+		m.log.Warnf("Unreadable message %s (type %s, kind %s)", evt.Info.ID, evt.Info.Type, kind)
+		content = unsupportedPart(kind)
+	}
+	m.postMessage(session, evt, content, mediaErr)
+}
+
+// postMessage posts what a message says as the chat's row: addressed, named and
+// marked as the chat stands, its quote and forward read off the envelope.
+func (m *Manager) postMessage(session *Session, evt *events.Message, content *MessageContent, mediaErr error) {
+	if session.replacesPlaceholder(evt.Info.ID) && len(content.Data) == 0 {
+		// the row holds the undecryptable placeholder's data, and a merge would keep it
+		content.Data = json.RawMessage("null")
 	}
 
 	chat := evt.Info.Chat
@@ -1227,7 +1352,12 @@ func (m *Manager) handleReceipt(session *Session, evt *events.Receipt) {
 		key = "delivered"
 	case types.ReceiptTypeRead, types.ReceiptTypeReadSelf:
 		key = "read"
+	case types.ReceiptTypePlayed, types.ReceiptTypePlayedSelf:
+		// a voice note listened to, a view-once medium opened
+		key = "played"
 	default:
+		// the devices' own bookkeeping: retries, the sender's other devices, errors
+		m.log.Debugf("Receipt %s for %v says nothing of the message", evt.Type, evt.MessageIDs)
 		return
 	}
 

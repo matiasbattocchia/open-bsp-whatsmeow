@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"go.mau.fi/whatsmeow"
+	"go.mau.fi/whatsmeow/proto/waCommon"
 	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/proto/waWeb"
 	"go.mau.fi/whatsmeow/types"
@@ -61,8 +62,9 @@ func (m *Manager) seedVotes(session *Session, source types.MessageSource, pollID
 }
 
 // pollVote reads a vote: opened with the poll's message secret, its hashes matched
-// back to the options the poll was seen with. Nil when either is missing — a poll
-// from before the bridge was there, or one it was never sent.
+// back to the options the poll was seen with. When either is missing — a poll from
+// before the bridge was there, or one it was never sent — the vote still says that
+// somebody voted on that poll, as an unsupported pollUpdate.
 func (m *Manager) pollVote(session *Session, evt *events.Message, update *waE2E.PollUpdateMessage) *MessageContent {
 	key := update.GetPollCreationMessageKey()
 	pollID := externalID(
@@ -73,22 +75,24 @@ func (m *Manager) pollVote(session *Session, evt *events.Message, update *waE2E.
 		),
 		key.GetID(),
 	)
+	unread := unsupportedPart("pollUpdate")
+	unread.ReMessageID = pollID
 
 	ctx := context.Background()
 	poll, err := m.store.GetPoll(ctx, pollID)
 	if err != nil {
 		m.log.Errorf("Load poll %s failed: %v", pollID, err)
-		return nil
+		return unread
 	}
 	if poll == nil {
 		m.log.Warnf("Vote %s is on poll %s, which the bridge never saw", evt.Info.ID, pollID)
-		return nil
+		return unread
 	}
 
 	vote, err := session.Client.DecryptPollVote(ctx, evt)
 	if err != nil {
 		m.log.Warnf("Vote %s on poll %s: %v", evt.Info.ID, pollID, err)
-		return nil
+		return unread
 	}
 
 	selected, unknown := selectedOptions(poll.Options, vote.GetSelectedOptions())
@@ -111,10 +115,33 @@ func (m *Manager) pollVote(session *Session, evt *events.Message, update *waE2E.
 	content, err := dataPart("poll_vote", data)
 	if err != nil {
 		m.log.Errorf("Encode vote %s failed: %v", evt.Info.ID, err)
-		return nil
+		return unread
 	}
 	content.ReMessageID = pollID
 	return content
+}
+
+// addPollOption keeps an option somebody added to a poll, so a vote that picks it
+// reads; the consumer hears of it in the next vote's tally, which lists it. key
+// is the poll's, in the adder's frame.
+func (m *Manager) addPollOption(session *Session, evt *events.Message, key *waCommon.MessageKey, option string) {
+	pollID := externalID(
+		session.Address, chatSegment(session, evt.Info.MessageSource),
+		keySender(
+			session, evt.Info.MessageSource, authorSegment(session, evt.Info),
+			key.GetFromMe(), key.GetParticipant(),
+		),
+		key.GetID(),
+	)
+	added, err := m.store.AddPollOption(context.Background(), pollID, option)
+	switch {
+	case err != nil:
+		m.log.Errorf("Add option to poll %s failed: %v", pollID, err)
+	case !added:
+		m.log.Warnf("Option %q is for poll %s, which the bridge never saw", option, pollID)
+	default:
+		m.log.Infof("Poll %s gained option %q", pollID, option)
+	}
 }
 
 // selectedOptions names the options a vote's hashes stand for, in the poll's order,

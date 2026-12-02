@@ -1,0 +1,115 @@
+package main
+
+import (
+	"time"
+
+	"go.mau.fi/whatsmeow/proto/waE2E"
+	"go.mau.fi/whatsmeow/types"
+	"go.mau.fi/whatsmeow/types/events"
+)
+
+// A message that does not decrypt is still a message: somebody said something.
+// whatsmeow asks the sender for it again, and the account's phone for its copy,
+// and either answer arrives as the message itself under the same id. So the
+// bridge waits for it, and only when it does not come posts a placeholder: an
+// unsupported row of type "undecryptable" under the message's own external id,
+// which the real content replaces if it ever comes.
+
+// UNDECRYPTABLE_GRACE is how long a message that did not decrypt is given to come
+// back before its placeholder is posted.
+var UNDECRYPTABLE_GRACE = time.Minute
+
+// PLACEHOLDER_MEMORY bounds how long a posted placeholder is remembered as one,
+// for the content that replaces it.
+const PLACEHOLDER_MEMORY = 24 * time.Hour
+
+func (m *Manager) handleUndecryptable(session *Session, evt *events.UndecryptableMessage) {
+	if session.Address == "" {
+		return
+	}
+	if evt.Info.Chat == types.StatusBroadcastJID || isChannel(evt.Info.Chat) {
+		return
+	}
+	// WhatsApp's own apps show nothing for these: the failure of something that
+	// was never a message of its own, as a reaction is not.
+	if evt.DecryptFailMode == events.DecryptFailHide {
+		m.log.Debugf("Message %s did not decrypt, and WhatsApp hides such failures", evt.Info.ID)
+		return
+	}
+	// A view-once medium is never sent to linked devices: it will not come back.
+	if evt.IsUnavailable && evt.UnavailableType == events.UnavailableTypeViewOnce {
+		m.postPlaceholder(session, evt.Info, "viewOnce")
+		return
+	}
+	m.log.Warnf("Message %s from %s did not decrypt; waiting %s for it", evt.Info.ID, evt.Info.Sender, UNDECRYPTABLE_GRACE)
+	info := evt.Info
+	session.awaitDecrypt(info.ID, UNDECRYPTABLE_GRACE, func() {
+		m.log.Warnf("Message %s never decrypted: posting its placeholder", info.ID)
+		m.postPlaceholder(session, info, "undecryptable")
+	})
+}
+
+// postPlaceholder posts the row of a message the bridge holds nothing of.
+func (m *Manager) postPlaceholder(session *Session, info types.MessageInfo, kind string) {
+	m.postMessage(session, &events.Message{Info: info, Message: &waE2E.Message{}}, unsupportedPart(kind), nil)
+	session.notePlaceholder(info.ID, time.Now())
+}
+
+// awaitDecrypt runs post after wait, unless the message comes back first.
+func (s *Session) awaitDecrypt(id string, wait time.Duration, post func()) {
+	s.decryptMu.Lock()
+	defer s.decryptMu.Unlock()
+	if s.awaiting == nil {
+		s.awaiting = make(map[string]*time.Timer)
+	}
+	if _, waiting := s.awaiting[id]; waiting {
+		return
+	}
+	s.awaiting[id] = time.AfterFunc(wait, func() {
+		s.decryptMu.Lock()
+		_, waiting := s.awaiting[id]
+		delete(s.awaiting, id)
+		s.decryptMu.Unlock()
+		if waiting {
+			post()
+		}
+	})
+}
+
+// decrypted is a message that arrived, so nothing waits for it any longer.
+func (s *Session) decrypted(id string) {
+	s.decryptMu.Lock()
+	defer s.decryptMu.Unlock()
+	if timer, waiting := s.awaiting[id]; waiting {
+		timer.Stop()
+		delete(s.awaiting, id)
+	}
+}
+
+// notePlaceholder remembers that id's row is a placeholder, forgetting the ones
+// too old to be replaced.
+func (s *Session) notePlaceholder(id string, now time.Time) {
+	s.decryptMu.Lock()
+	defer s.decryptMu.Unlock()
+	if s.placeholders == nil {
+		s.placeholders = make(map[string]time.Time)
+	}
+	for old, at := range s.placeholders {
+		if now.Sub(at) > PLACEHOLDER_MEMORY {
+			delete(s.placeholders, old)
+		}
+	}
+	s.placeholders[id] = now
+}
+
+// replacesPlaceholder answers whether id's row is a placeholder, which the content
+// about to be posted replaces; it is one no longer.
+func (s *Session) replacesPlaceholder(id string) bool {
+	s.decryptMu.Lock()
+	defer s.decryptMu.Unlock()
+	if _, ok := s.placeholders[id]; !ok {
+		return false
+	}
+	delete(s.placeholders, id)
+	return true
+}

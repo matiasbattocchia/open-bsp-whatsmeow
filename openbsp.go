@@ -83,8 +83,8 @@ func mediaUploadTimeout(size int) time.Duration {
 	return budget
 }
 
-// WebhookBatch mirrors the connector webhook contract (see
-// supabase/functions/_shared/connector_webhook.ts in open-bsp-api).
+// WebhookBatch mirrors the connector webhook contract: CONTRACT.md, and the
+// header of supabase/functions/generic-webhook/index.ts in open-bsp-api.
 type WebhookBatch struct {
 	OrganizationAddress string `json:"organization_address"`
 	// True on history-import batches (pairing backfill) — the connector flags
@@ -132,6 +132,10 @@ type WebhookTyping struct {
 // sibling_group). Picture is "set" or "removed". Unknown names, by tag, a change
 // whatsmeow could not read, so none passes in silence.
 //
+// Pinned is a message pinned in the chat for everyone in it, false when it is
+// unpinned: Message is that message's external id, Until when the pin lapses,
+// as its pinner chose.
+//
 // Call is a call in the chat: started (a group call), ended, missed or
 // rejected, its kind and, once ended, its length. View is how the account's
 // own app shows the chat, changed on the phone; nobody else in it sees that.
@@ -167,6 +171,9 @@ type WebhookRoom struct {
 	Unlinked     []roomLink    `json:"unlinked,omitempty"`
 	Picture      string        `json:"picture,omitempty"`
 	Unknown      []string      `json:"unknown,omitempty"`
+	Pinned       *bool         `json:"pinned,omitempty"`
+	Message      string        `json:"message,omitempty"`
+	Until        string        `json:"until,omitempty"`
 	Call         *roomCall     `json:"call,omitempty"`
 	View         *roomView     `json:"view,omitempty"`
 	Timestamp    string        `json:"timestamp,omitempty"`
@@ -307,8 +314,9 @@ type WebhookRevoke struct {
 
 // MessageContent is a v1 content Part: TextPart (type "text", kinds
 // text/reaction), FilePart (type "file", Text carries the caption), or
-// DataPart (type "data", kinds location/contacts, payload in Data using the
-// same shapes as the Cloud API service).
+// DataPart (type "data", payload in Data, in the Cloud API service's shapes
+// where it has one). A message the bridge cannot read is the DataPart kind
+// "unsupported", Data {type} naming its kind (kinds.go).
 //
 // Outbound, three data kinds act on a message already sent rather than carrying
 // content of their own, each naming its referent in ReMessageID: "reaction"
@@ -531,9 +539,11 @@ func (o *OpenBSP) UploadMedia(organizationAddress, name, mimeType string, data [
 // management function owns all onboarding-related DB writes. `connected` is
 // posted on pairing and, with LinkEvents, on every reconnect; `disconnected`
 // only with LinkEvents; `temporary_ban` when WhatsApp bars the number for a
-// while (extra: code, expire in seconds when it says).
+// while (extra: code, expire in seconds when it says); `replaced` when another
+// connection took the session over; `client_outdated` when WhatsApp refuses
+// this whatsmeow until the bridge is upgraded.
 type SessionEvent struct {
-	Event          string `json:"event"` // connected | disconnected | logged_out | temporary_ban
+	Event          string `json:"event"` // connected | disconnected | logged_out | temporary_ban | replaced | client_outdated
 	OrganizationID string `json:"organization_id"`
 	Address        string `json:"address"`
 	// Empty for the org's shared inbox; set for a personal session.
