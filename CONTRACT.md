@@ -66,7 +66,7 @@ arm automation, while a room line informs and wakes nobody.
 | Item | Bridge | OpenBSP | liquen |
 |---|---|---|---|
 | Text (`conversation`, `extendedTextMessage`; a press on a bot's button reads as its option) | sends `text` | stored | stored |
-| Image, audio, video, video note (`ptvMessage`, a video), document, sticker | sends `file`, bytes through `/media` | stored | stored |
+| Image, audio, video, video note (`ptvMessage`, a video), an instant photo or video (`instantImageMessage`, `instantVideoMessage`), document, sticker | sends `file`, bytes through `/media` | stored | stored |
 | A medium whose bytes did not land (failed download or upload; every medium in history) | sends `media_placeholder`, the reason in `status` | stored | stored |
 | Reaction (`reactionMessage`, `encReactionMessage`) | sends `reaction`, `re_message_id` its target | stored | stored |
 | Location | sends `location` | stored | stored |
@@ -93,6 +93,7 @@ arm automation, while a room line informs and wakes nobody.
 | Any other message field | sends `unsupported`, `type` its kind (`placeholder`, `richResponse`, …) | stored | stored |
 | A message that does not decrypt (`UndecryptableMessage`) | asked again of the sender and the phone; after a minute sends `unsupported` `undecryptable` under its id, which its content replaces (`data: null`) if it comes | stored | stored |
 | … a view-once medium, never sent to linked devices | sends `unsupported` `viewOnce` at once | stored | stored |
+| … a message in a group whose chat is restricted (`sender_drop`), never sent to linked devices | sends `unsupported` `senderDrop` at once | stored | stored |
 | … a failure WhatsApp's apps hide (`DecryptFailHide`) | drops: no content of its own | – | – |
 | A line in any chat but its own, on a number liquen keeps to its chat with itself | sends | as above | ignored, before it is read; its history wholly |
 | History: everything above | as live, but no medium's bytes | | |

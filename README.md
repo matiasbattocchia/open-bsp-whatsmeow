@@ -152,7 +152,8 @@ Working end to end:
 - Text messages in/out (echoes included: phone-sent messages become
   outgoing rows, bridge-sent ones dedupe on `external_id`)
 - Media in/out (image, audio, video, document, sticker; a video note in is a
-  video). Inbound: `Download()` (fetch+decrypt) → webhook `/media` → FilePart with the
+  video, an instant photo or video an image or a video). Inbound:
+  `Download()` (fetch+decrypt) → webhook `/media` → FilePart with the
   returned `internal://` URI; on failure the message is preserved with an
   error status. Outbound: GET the signed `media_url` from the dispatcher →
   `Upload()` (encrypt+push to WhatsApp CDN) → per-kind protobuf, enforcing
@@ -190,7 +191,8 @@ Working end to end:
   is asked again, of the sender and of the account's phone; one that has not
   come back after a minute is `unsupported` `undecryptable` under its own id,
   which its content replaces if it comes later (`viewOnce` at once for a
-  view-once medium, which linked devices never get)
+  view-once medium, and `senderDrop` for a message in a group whose chat is
+  restricted: linked devices never get either)
 - Replies (`re_message_id` ↔ quoted message) in/out; edits and revokes in
 - Delivery/read/played receipts in; read receipts + typing indicators out
   (`MarkRead`, `SendChatPresence`)

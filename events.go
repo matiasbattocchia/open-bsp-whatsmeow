@@ -420,6 +420,10 @@ func inboundMediaInfo(msg *waE2E.Message) *inboundMedia {
 	case msg.GetImageMessage() != nil:
 		img := msg.GetImageMessage()
 		return &inboundMedia{kind: "image", mime: img.GetMimetype(), caption: img.GetCaption(), source: img}
+	case msg.GetInstantImageMessage() != nil:
+		// an instant photo: a photo to every reader
+		img := msg.GetInstantImageMessage()
+		return &inboundMedia{kind: "image", mime: img.GetMimetype(), caption: img.GetCaption(), source: img}
 	case msg.GetAudioMessage() != nil:
 		aud := msg.GetAudioMessage()
 		return &inboundMedia{kind: "audio", mime: aud.GetMimetype(), source: aud}
@@ -430,6 +434,10 @@ func inboundMediaInfo(msg *waE2E.Message) *inboundMedia {
 		// a video note, the round video recorded in the chat: a video to every reader
 		ptv := msg.GetPtvMessage()
 		return &inboundMedia{kind: "video", mime: ptv.GetMimetype(), caption: ptv.GetCaption(), source: ptv}
+	case msg.GetInstantVideoMessage() != nil:
+		// an instant video: a video to every reader
+		vid := msg.GetInstantVideoMessage()
+		return &inboundMedia{kind: "video", mime: vid.GetMimetype(), caption: vid.GetCaption(), source: vid}
 	case msg.GetDocumentMessage() != nil:
 		doc := msg.GetDocumentMessage()
 		return &inboundMedia{kind: "document", mime: doc.GetMimetype(), name: doc.GetFileName(), caption: doc.GetCaption(), source: doc}
@@ -451,7 +459,9 @@ func mentionsIn(session *Session, msg *waE2E.Message, text string) (string, []Me
 	for _, ctx := range []*waE2E.ContextInfo{
 		msg.GetExtendedTextMessage().GetContextInfo(),
 		msg.GetImageMessage().GetContextInfo(),
+		msg.GetInstantImageMessage().GetContextInfo(),
 		msg.GetVideoMessage().GetContextInfo(),
+		msg.GetInstantVideoMessage().GetContextInfo(),
 		msg.GetDocumentMessage().GetContextInfo(),
 	} {
 		jids := ctx.GetMentionedJID()
@@ -483,9 +493,11 @@ func contextInfos(msg *waE2E.Message) []*waE2E.ContextInfo {
 	return []*waE2E.ContextInfo{
 		msg.GetExtendedTextMessage().GetContextInfo(),
 		msg.GetImageMessage().GetContextInfo(),
+		msg.GetInstantImageMessage().GetContextInfo(),
 		msg.GetAudioMessage().GetContextInfo(),
 		msg.GetVideoMessage().GetContextInfo(),
 		msg.GetPtvMessage().GetContextInfo(),
+		msg.GetInstantVideoMessage().GetContextInfo(),
 		msg.GetDocumentMessage().GetContextInfo(),
 		msg.GetStickerMessage().GetContextInfo(),
 		msg.GetLocationMessage().GetContextInfo(),

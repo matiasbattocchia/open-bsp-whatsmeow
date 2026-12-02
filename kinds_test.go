@@ -124,6 +124,17 @@ func TestAVideoNoteIsAVideo(t *testing.T) {
 	}
 }
 
+func TestInstantMediaIsMedia(t *testing.T) {
+	photo := inboundMediaInfo(&waE2E.Message{InstantImageMessage: &waE2E.ImageMessage{Mimetype: proto.String("image/jpeg")}})
+	if photo == nil || photo.kind != "image" || photo.mime != "image/jpeg" || photo.source == nil {
+		t.Errorf("an instant photo reads as %+v", photo)
+	}
+	video := inboundMediaInfo(&waE2E.Message{InstantVideoMessage: &waE2E.VideoMessage{Mimetype: proto.String("video/mp4")}})
+	if video == nil || video.kind != "video" || video.mime != "video/mp4" || video.source == nil {
+		t.Errorf("an instant video reads as %+v", video)
+	}
+}
+
 // An order reads in the Cloud API's shape, its prices out of WhatsApp's
 // thousandths, and says what its items add up to.
 func TestOrderData(t *testing.T) {
@@ -474,6 +485,13 @@ func TestAnUndecryptableMessageIsWaitedFor(t *testing.T) {
 	batches, _ = r.heard(t, externalID(session.Address, ana, ana, "ONCE"))
 	if string(batches[len(batches)-1].Messages[0].Content.Data) != `{"type":"viewOnce"}` {
 		t.Errorf("a view-once medium = %+v", batches[len(batches)-1])
+	}
+	m.handleUndecryptable(session, &events.UndecryptableMessage{
+		Info: failed("DROP").Info, IsUnavailable: true, UnavailableType: events.UnavailableTypeSenderDrop,
+	})
+	batches, _ = r.heard(t, externalID(session.Address, ana, ana, "DROP"))
+	if string(batches[len(batches)-1].Messages[0].Content.Data) != `{"type":"senderDrop"}` {
+		t.Errorf("a message kept from linked devices = %+v", batches[len(batches)-1])
 	}
 	for _, batch := range batches {
 		if strings.HasSuffix(batch.Messages[0].ExternalID, ".HIDDEN") {

@@ -36,10 +36,17 @@ func (m *Manager) handleUndecryptable(session *Session, evt *events.Undecryptabl
 		m.log.Debugf("Message %s did not decrypt, and WhatsApp hides such failures", evt.Info.ID)
 		return
 	}
-	// A view-once medium is never sent to linked devices: it will not come back.
-	if evt.IsUnavailable && evt.UnavailableType == events.UnavailableTypeViewOnce {
-		m.postPlaceholder(session, evt.Info, "viewOnce")
-		return
+	// A view-once medium is never sent to linked devices, nor is a message in a
+	// group whose chat is restricted: neither will come back.
+	if evt.IsUnavailable {
+		switch evt.UnavailableType {
+		case events.UnavailableTypeViewOnce:
+			m.postPlaceholder(session, evt.Info, "viewOnce")
+			return
+		case events.UnavailableTypeSenderDrop:
+			m.postPlaceholder(session, evt.Info, "senderDrop")
+			return
+		}
 	}
 	m.log.Warnf("Message %s from %s did not decrypt; waiting %s for it", evt.Info.ID, evt.Info.Sender, UNDECRYPTABLE_GRACE)
 	info := evt.Info
