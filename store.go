@@ -208,9 +208,11 @@ func finishOpen(ctx context.Context, db *sql.DB, dialect string, log waLog.Logge
 	// The people whose profile each account has read once (profiles.go).
 	if _, err := db.ExecContext(ctx, `
 		create table if not exists bridge_profiles (
-			account text not null,
-			peer    text not null,
-			read_at bigint not null,
+			account    text not null,
+			peer       text not null,
+			read_at    bigint not null,
+			picture_id text not null default '',
+			picture    text not null default '',
 			primary key (account, peer)
 		)`); err != nil {
 		return nil, fmt.Errorf("create bridge_profiles: %w", err)
@@ -347,13 +349,28 @@ func (s *Store) ProfileRead(ctx context.Context, account, peer string) (bool, er
 	return err == nil, err
 }
 
-// SaveProfileRead notes that account read peer's profile at at.
-func (s *Store) SaveProfileRead(ctx context.Context, account, peer string, at time.Time) error {
+// SaveProfileRead notes that account read peer's profile at at, its picture the
+// one WhatsApp names pictureID, kept at picture.
+func (s *Store) SaveProfileRead(ctx context.Context, account, peer string, at time.Time, pictureID, picture string) error {
 	_, err := s.DB.ExecContext(ctx, `
-		insert into bridge_profiles (account, peer, read_at) values ($1, $2, $3)
-		on conflict (account, peer) do update set read_at = excluded.read_at`,
-		account, peer, at.UnixMilli())
+		insert into bridge_profiles (account, peer, read_at, picture_id, picture)
+		values ($1, $2, $3, $4, $5)
+		on conflict (account, peer) do update
+		set read_at = excluded.read_at, picture_id = excluded.picture_id, picture = excluded.picture`,
+		account, peer, at.UnixMilli(), pictureID, picture)
 	return err
+}
+
+// ProfilePicture is the picture kept of peer's profile, by the id WhatsApp
+// named it with; both empty when none was.
+func (s *Store) ProfilePicture(ctx context.Context, account, peer string) (pictureID, picture string, err error) {
+	err = s.DB.QueryRowContext(ctx, `
+		select picture_id, picture from bridge_profiles where account = $1 and peer = $2`,
+		account, peer).Scan(&pictureID, &picture)
+	if err == sql.ErrNoRows {
+		return "", "", nil
+	}
+	return pictureID, picture, err
 }
 
 // SaveInteractive keeps the choices a message offered (InteractiveData as JSON).

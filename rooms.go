@@ -74,7 +74,20 @@ func viewChange(session *Session, evt any) (room WebhookRoom, ok bool) {
 	view := &roomView{}
 	var chat types.JID
 	var at time.Time
+	var message string
 	switch v := evt.(type) {
+	case *events.Star:
+		chat, at = v.ChatJID, v.Timestamp
+		view.Starred = new(v.Action.GetStarred())
+		source := types.MessageSource{
+			Chat: v.ChatJID, Sender: v.SenderJID, IsFromMe: v.IsFromMe,
+			IsGroup: v.ChatJID.Server == types.GroupServer,
+		}
+		author := session.Address
+		if !v.IsFromMe {
+			author = senderAddressFor(session, source)
+		}
+		message = externalID(session.Address, chatSegment(session, source), author, v.MessageID)
 	case *events.Archive:
 		chat, at = v.JID, v.Timestamp
 		view.Archived = new(v.Action.GetArchived())
@@ -124,6 +137,7 @@ func viewChange(session *Session, evt any) (room WebhookRoom, ok bool) {
 	return WebhookRoom{
 		Address:   address,
 		View:      view,
+		Message:   message,
 		Timestamp: changedAt(at).Format(time.RFC3339),
 	}, true
 }

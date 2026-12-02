@@ -205,10 +205,11 @@ type Manager struct {
 	sessions map[string]*Session        // by Address
 	pending  map[string]*PendingSession // by pairing session id
 
-	// How a profile is read (profiles.go), nil the session's own client, and how
-	// often, zero PROFILE_TICK.
-	userInfo    func(context.Context, *Session, []types.JID) (map[types.JID]types.UserInfo, error)
-	profileTick time.Duration
+	// How a profile and its picture are read (profiles.go), nil the session's own
+	// client, and how often, zero PROFILE_TICK.
+	userInfo     func(context.Context, *Session, []types.JID) (map[types.JID]types.UserInfo, error)
+	fetchPicture func(context.Context, *Session, types.JID) ([]byte, string, error)
+	profileTick  time.Duration
 }
 
 func NewManager(st *Store, openbsp *OpenBSP, log waLog.Logger) *Manager {

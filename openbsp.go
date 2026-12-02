@@ -133,8 +133,8 @@ type WebhookTyping struct {
 // whatsmeow could not read, so none passes in silence.
 //
 // Pinned is a message pinned in the chat for everyone in it, false when it is
-// unpinned: Message is that message's external id, Until when the pin lapses,
-// as its pinner chose.
+// unpinned, Until when the pin lapses, as its pinner chose. Message names the
+// message a pin, or a star of the account's View, is of: its external id.
 //
 // Call is a call in the chat: started (a group call), ended, missed or
 // rejected, its kind and, once ended, its length. View is how the account's
@@ -202,8 +202,9 @@ type roomCall struct {
 // roomView is the account's own view of a chat, each field present only when
 // it moved: archived, muted (Until when the mute ends, if it does), pinned to
 // the top, read or unread, cleared, deleted from the list, the peer blocked,
-// locked behind the phone's lock, a favorite, and the Business labels put on
-// or taken off.
+// locked behind the phone's lock, a favorite, the Business labels put on or
+// taken off, and a message in it starred or unstarred — its own bookmark,
+// the line's Message naming it.
 type roomView struct {
 	Archived *bool       `json:"archived,omitempty"`
 	Muted    *bool       `json:"muted,omitempty"`
@@ -216,6 +217,7 @@ type roomView struct {
 	Locked   *bool       `json:"locked,omitempty"`
 	Favorite *bool       `json:"favorite,omitempty"`
 	Labels   *roomLabels `json:"labels,omitempty"`
+	Starred  *bool       `json:"starred,omitempty"`
 }
 
 type roomLabels struct {

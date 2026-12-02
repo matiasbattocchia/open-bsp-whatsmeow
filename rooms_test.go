@@ -292,3 +292,25 @@ func TestHistoryView(t *testing.T) {
 		t.Error("a mute already over is no view")
 	}
 }
+
+// A message the account starred is its own view of the chat, naming the message:
+// its own in a group, somebody else's in a DM.
+func TestStarChange(t *testing.T) {
+	session := &Session{Address: "5491100000009"}
+	star := &events.Star{
+		ChatJID: groupID, SenderJID: anaJID, MessageID: "M1", Timestamp: roomAt,
+		Action: &waSyncAction.StarAction{Starred: proto.Bool(true)},
+	}
+	room, ok := viewChange(session, star)
+	if !ok || room.Address != groupID.String() || room.View == nil || room.View.Starred == nil ||
+		!*room.View.Starred || room.Message != externalID(session.Address, groupID.User, "5491100000001", "M1") {
+		t.Fatalf("a star in a group: %+v %v", room, ok)
+	}
+	star.ChatJID, star.IsFromMe = anaJID, true
+	star.Action = &waSyncAction.StarAction{Starred: proto.Bool(false)}
+	room, ok = viewChange(session, star)
+	if !ok || room.Address != "5491100000001" || *room.View.Starred ||
+		room.Message != externalID(session.Address, "5491100000001", session.Address, "M1") {
+		t.Fatalf("an unstar of our own in a DM: %+v %v", room, ok)
+	}
+}

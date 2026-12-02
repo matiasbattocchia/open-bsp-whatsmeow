@@ -162,7 +162,7 @@ func (m *Manager) handleEvent(session *Session, evt any) {
 		}
 
 	case *events.Archive, *events.Mute, *events.Pin, *events.MarkChatAsRead,
-		*events.ClearChat, *events.DeleteChat, *events.LabelAssociationChat:
+		*events.ClearChat, *events.DeleteChat, *events.LabelAssociationChat, *events.Star:
 		if change, ok := viewChange(session, v); ok {
 			m.postRoom(session, change)
 		}

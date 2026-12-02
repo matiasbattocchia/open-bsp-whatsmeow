@@ -117,3 +117,41 @@ func TestAProfileIsReadTheFirstTimeTheAccountMeetsSomebody(t *testing.T) {
 		t.Errorf("a group or the account itself was met: %v", later.profiles.met)
 	}
 }
+
+// A profile's picture is fetched and kept through /media, and kept as it is while
+// WhatsApp names the same picture; a picture nobody set is no picture.
+func TestAProfilePictureIsKeptThroughMedia(t *testing.T) {
+	m, session, _ := readingHarness(t)
+	var fetched []string
+	m.fetchPicture = func(_ context.Context, _ *Session, jid types.JID) ([]byte, string, error) {
+		fetched = append(fetched, jid.User)
+		return []byte("jpeg"), "image/jpeg", nil
+	}
+	ctx := context.Background()
+	ana := queuedPerson{address: anaJID.User, jid: anaJID}
+	m.userInfo = func(context.Context, *Session, []types.JID) (map[types.JID]types.UserInfo, error) {
+		return map[types.JID]types.UserInfo{anaJID: {PictureID: "p1"}}, nil
+	}
+	first, err := m.postProfiles(ctx, session, []queuedPerson{ana})
+	if err != nil || first[ana.address].Picture != "internal://media/1" {
+		t.Fatalf("first read = %+v, %v", first, err)
+	}
+	again, _ := m.postProfiles(ctx, session, []queuedPerson{ana})
+	if again[ana.address].Picture != "internal://media/1" || len(fetched) != 1 {
+		t.Errorf("the same picture was fetched again: %+v %v", again, fetched)
+	}
+	m.userInfo = func(context.Context, *Session, []types.JID) (map[types.JID]types.UserInfo, error) {
+		return map[types.JID]types.UserInfo{anaJID: {PictureID: "p2"}}, nil
+	}
+	changed, _ := m.postProfiles(ctx, session, []queuedPerson{ana})
+	if changed[ana.address].Picture != "internal://media/2" || len(fetched) != 2 {
+		t.Errorf("a new picture = %+v %v", changed, fetched)
+	}
+	m.userInfo = func(context.Context, *Session, []types.JID) (map[types.JID]types.UserInfo, error) {
+		return map[types.JID]types.UserInfo{anaJID: {}}, nil
+	}
+	none, _ := m.postProfiles(ctx, session, []queuedPerson{ana})
+	if none[ana.address].Picture != "" || len(fetched) != 2 {
+		t.Errorf("no picture = %+v %v", none, fetched)
+	}
+}

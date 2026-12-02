@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -252,6 +253,7 @@ type batchReceiver struct {
 	mu      sync.Mutex
 	batches []WebhookBatch
 	bodies  []string
+	media   int
 	server  *httptest.Server
 }
 
@@ -285,6 +287,14 @@ func readingHarness(t *testing.T) (*Manager, *Session, *batchReceiver) {
 
 	r := &batchReceiver{}
 	r.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if strings.HasSuffix(req.URL.Path, "/media") {
+			r.mu.Lock()
+			r.media++
+			n := r.media
+			r.mu.Unlock()
+			_, _ = fmt.Fprintf(w, `{"uri": "internal://media/%d"}`, n)
+			return
+		}
 		body, _ := io.ReadAll(req.Body)
 		var batch WebhookBatch
 		_ = json.Unmarshal(body, &batch)

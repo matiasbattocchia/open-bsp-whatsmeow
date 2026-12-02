@@ -204,8 +204,10 @@ Working end to end:
   stops notifying new messages
 - Contact pushnames, and profiles: the first time an account meets somebody
   (their message, or its own to them) it reads their profile — `about`,
-  `verified_name`, `verified_level`, `picture_id`, `lid`, `devices` (how
-  many), `read_at`, each present, empty when WhatsApp says nothing — and posts
+  `verified_name`, `verified_level`, `picture_id`, `picture` (the thumbnail,
+  stored through `/media` like any medium, and fetched again only when
+  `picture_id` changes), `lid`, `devices` (how many), `read_at`, each
+  present, empty when WhatsApp says nothing — and posts
   it on the contacts feed as `extra.profile`; again whenever
   `GET /profiles` asks. Reads go out 20 people every 10 seconds, so a
   pairing's history does not burst
@@ -291,7 +293,8 @@ it (canonical digits; absent when WhatsApp itself did, and on the account's own
   `archived`, `muted` (`until`, RFC 3339, unless it is for always), `pinned`,
   `read`, `cleared`, `deleted`, `blocked` (in the contact's direct chat),
   `locked`, `favorite`, `labels: {added, removed}` (a label's name once an edit
-  has named it this process lifetime, else its id). A chat's view at linking
+  has named it this process lifetime, else its id), `starred` (a message the
+  account bookmarked, or no longer, `message` its external id). A chat's view at linking
   comes with the history import, one line per chat that has one.
 
 Every line carries the chat's `muted`/`archived` marks, as a message does,

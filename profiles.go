@@ -2,6 +2,10 @@ package main
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
 	"sync"
 	"time"
 
@@ -10,7 +14,8 @@ import (
 )
 
 // A person's profile is what WhatsApp says of them beyond their messages: their
-// about text, a business's verified name and its level, their picture's id,
+// about text, a business's verified name and its level, their picture — its id,
+// and the picture itself, kept through the receiver's /media like any medium —
 // their LID and how many devices they use. An account reads it the first time
 // it meets someone — their first message, or its own first one to them — and
 // again whenever a consumer asks (GET /profiles), and posts it on the contacts
@@ -34,6 +39,7 @@ type ProfileData struct {
 	VerifiedName  string `json:"verified_name"`
 	VerifiedLevel string `json:"verified_level"`
 	PictureID     string `json:"picture_id"`
+	Picture       string `json:"picture"`
 	LID           string `json:"lid"`
 	Devices       int    `json:"devices"`
 	ReadAt        string `json:"read_at"`
@@ -188,12 +194,13 @@ func (m *Manager) postProfiles(ctx context.Context, session *Session, people []q
 			continue
 		}
 		profile := profileOf(info, now)
+		profile.Picture = m.pictureOf(ctx, session, person, info.PictureID)
 		profiles[person.address] = profile
 		batch.Contacts = append(batch.Contacts, WebhookContact{
 			Address: person.address,
 			Extra:   map[string]any{"profile": profile},
 		})
-		if err := m.store.SaveProfileRead(ctx, session.Address, person.address, now); err != nil {
+		if err := m.store.SaveProfileRead(ctx, session.Address, person.address, now, profile.PictureID, profile.Picture); err != nil {
 			m.log.Errorf("Note profile of %s read failed: %v", person.address, err)
 		}
 	}
@@ -203,4 +210,73 @@ func (m *Manager) postProfiles(ctx context.Context, session *Session, people []q
 		}
 	}
 	return profiles, nil
+}
+
+// PICTURE_TIMEOUT bounds the download of one profile picture.
+const PICTURE_TIMEOUT = 30 * time.Second
+
+// pictureOf is a person's profile picture as the receiver keeps it: the one kept
+// already while WhatsApp names the same picture, else its thumbnail fetched and
+// stored through /media. Empty when they have none, or none this account may see.
+func (m *Manager) pictureOf(ctx context.Context, session *Session, person queuedPerson, pictureID string) string {
+	if pictureID == "" {
+		return ""
+	}
+	if keptID, kept, err := m.store.ProfilePicture(ctx, session.Address, person.address); err == nil &&
+		keptID == pictureID && kept != "" {
+		return kept
+	}
+	fetch := m.fetchPicture
+	if fetch == nil {
+		fetch = fetchPicture
+	}
+	data, mime, err := fetch(ctx, session, person.jid)
+	if err != nil {
+		m.log.Warnf("Fetch picture of %s for %s failed: %v", person.address, session.Address, err)
+		return ""
+	}
+	if len(data) == 0 {
+		return ""
+	}
+	uri, err := session.receiver.UploadMedia(session.Address, person.address+".jpg", mime, data)
+	if err != nil {
+		m.log.Warnf("Store picture of %s for %s failed: %v", person.address, session.Address, err)
+		return ""
+	}
+	return uri
+}
+
+// fetchPicture downloads a person's profile thumbnail, what an avatar shows: a
+// picture's URL answers a plain GET until it expires.
+func fetchPicture(ctx context.Context, session *Session, jid types.JID) ([]byte, string, error) {
+	info, err := session.Client.GetProfilePictureInfo(ctx, jid, &whatsmeow.GetProfilePictureParams{Preview: true})
+	if err != nil || info == nil || info.URL == "" {
+		if errors.Is(err, whatsmeow.ErrProfilePictureNotSet) || errors.Is(err, whatsmeow.ErrProfilePictureUnauthorized) {
+			return nil, "", nil
+		}
+		return nil, "", err
+	}
+	ctx, cancel := context.WithTimeout(ctx, PICTURE_TIMEOUT)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, info.URL, nil)
+	if err != nil {
+		return nil, "", err
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return nil, "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, "", fmt.Errorf("picture responded %d", resp.StatusCode)
+	}
+	data, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, "", err
+	}
+	mime := resp.Header.Get("Content-Type")
+	if mime == "" {
+		mime = "image/jpeg"
+	}
+	return data, mime, nil
 }

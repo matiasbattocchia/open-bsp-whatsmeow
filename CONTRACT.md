@@ -150,6 +150,7 @@ The bridge sends every field below on `rooms`.
 | `view.archived`, `view.muted` | `Archive`, `Mute`; history | used: `conversations.extra` | stored |
 | `view.until` | `Mute` | ignored | stored |
 | `view.pinned`, `read`, `cleared`, `deleted`, `blocked`, `locked`, `favorite`, `labels` | `Pin`, `MarkChatAsRead`, `ClearChat`, `DeleteChat`, `Blocklist`, `AppState` (lock, favorites), `LabelAssociationChat` | ignored | stored |
+| `view.starred`, `message`: a message the account starred, or unstarred | `Star` | ignored | stored; the line's `ref` is the message |
 | `muted`, `archived`: the chat's marks on any other line | | ignored: the line that moves them is a `view`, and messages carry them | stored, the line's marks |
 | `members`, `admin`, `community` | the group's cached facts | ignored | stored with a change; ignored on a line with none, as messages carry them |
 | `timestamp` | | ignored | the line's time |
@@ -169,7 +170,7 @@ What the bridge takes from these events and does not send:
 | Item | Bridge | OpenBSP | liquen |
 |---|---|---|---|
 | `contacts`: a pushname heard live or in history | sends | used: `contacts_addresses.extra` | used: name cache; the account's own name onto its connection |
-| `contacts`: a person's profile, `extra.profile` (`about`, `verified_name`, `verified_level`, `picture_id`, `lid`, `devices`, `read_at`), read the first time the account meets them and whenever `GET /profiles` asks | sends | used: `contacts_addresses.extra.profile` | ignored: the feed is a name cache there |
+| `contacts`: a person's profile, `extra.profile` (`about`, `verified_name`, `verified_level`, `picture_id`, `picture`, `lid`, `devices`, `read_at`), read the first time the account meets them and whenever `GET /profiles` asks | sends, the picture's thumbnail through `/media` | used: `contacts_addresses.extra.profile`, the picture in storage | ignored: the feed is a name cache there; the picture is stored |
 | `typing` (`ChatPresence`) | sends | ignored | used: `status.typing` on the chat's newest lines |
 | Media bytes | sends to `/media` | stored | stored |
 
@@ -204,7 +205,6 @@ What the bridge takes from these events and does not send:
 | `UserAbout` | a contact's about text changed | used by nothing: whatsmeow sends it only while connected and keeps none of it; the profile read says the about text |
 | `UserStatusMute` | the account muted a contact's statuses | none: Status is no conversation |
 | `Presence` | online and last seen; needs a subscription per contact | **gap** |
-| `Star` | the account starred a message: its own bookmark | open |
 | `DeleteForMe` | the account deleted a message from its own devices only | **gap** |
-| `IdentityChange` | a contact's keys changed | open |
+| `IdentityChange` | a contact's security code changed: a reinstall or a new phone, same number | **gap** |
 | Pairing, QR, keep-alive | the bridge's own work | no wire item |
