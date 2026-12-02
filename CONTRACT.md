@@ -93,6 +93,7 @@ arm automation, while a room line informs and wakes nobody.
 | A message that does not decrypt (`UndecryptableMessage`) | asked again of the sender and the phone; after a minute sends `unsupported` `undecryptable` under its id, which its content replaces (`data: null`) if it comes | stored | stored |
 | … a view-once medium, never sent to linked devices | sends `unsupported` `viewOnce` at once | stored | stored |
 | … a failure WhatsApp's apps hide (`DecryptFailHide`) | drops: no content of its own | – | – |
+| A line in any chat but its own, on a number liquen keeps to its chat with itself | sends | as above | ignored, before it is read; its history wholly |
 | History: everything above | as live, but no medium's bytes | | |
 | History: edits, revokes, votes, reactions, added options, sent on their own | drops: no content, the history's copy of their message already holds them | – | – |
 | History: the reactions a message carries (`WebMessageInfo.Reactions`) | sends each as a `reaction` row, as live | stored | stored |
@@ -119,13 +120,13 @@ The bridge sends each field when it knows it.
 
 | Item | Bridge | OpenBSP | liquen |
 |---|---|---|---|
-| Edit (`MESSAGE_EDIT`, plain or secret-encrypted) | sends `edits` | used: the original's `content.text` and `status.edited`, a row of its own when the original never arrived; `external_id`, marks and facts ignored; **gap**: `mentions` lost (O4) | stored, its own line |
+| Edit (`MESSAGE_EDIT`, plain or secret-encrypted) | sends `edits` | used: the original's `content.text`, `content.mentions` and `status.edited`, a row of its own when the original never arrived; `external_id`, marks and facts ignored | stored, its own line |
 | Edit the bridge cannot read: new content with no text, or a secret it cannot open | sends `unsupported` `edit` under its own id, `re_message_id` the original, as the Cloud API does | stored | stored |
 | Secret-encrypted edit of an event or a poll | sends `unsupported` `edit`, `re_message_id` the original | stored | stored |
 | Any other secret-encrypted change (a scheduled message, …) | sends `unsupported` `secretEncrypted`, `re_message_id` the original | stored | stored |
 | Revoke | sends `revokes` | used: the original's `status.deleted`; `external_id`, chat and sender ignored | stored, its own line |
 | Receipt: delivered, read, read-self | sends `statuses` | used: merged into the row's `status` | used: merged into the line's status |
-| Receipt: played, played-self (a voice note heard, a view-once medium opened) | sends `statuses`, `played` | used: merged into the row's `status` | **gap**: read no further than `read` (L7) |
+| Receipt: played, played-self (a voice note heard, a view-once medium opened) | sends `statuses`, `played` | used: merged into the row's `status` | ignored: `read` already said it |
 | Receipt: retry, sender, server-error, inactive, peer_msg, hist_sync | drops: no content, the devices' own bookkeeping | – | – |
 
 ## Room lines
@@ -134,22 +135,23 @@ The bridge sends every field below on `rooms`.
 
 | Field | From | OpenBSP | liquen |
 |---|---|---|---|
-| `name` alone: a group's subject first seen | `GroupInfo`, history | ignored, **gap**: read as `groups` until 2026-11-11 (O1) | used: name cache, the conversation's name |
-| `renamed`, `was` | `GroupInfo` | ignored, **gap** (O1) | stored |
+| `name`: the room's name now; alone, a group's subject first seen | `GroupInfo`, history, every line | used: `conversations.name` | used: name cache, the conversation's name |
+| `renamed`, `was` | `GroupInfo` | ignored: `name` says the new one | stored |
 | `created`, `joined`, `left`, `promoted`, `demoted`, `by`, `reason` | `GroupInfo`, `JoinedGroup` | ignored | stored |
 | `description`, `announce`, `locked`, `disappearing`, `approval` | `GroupInfo`; a direct chat's timer from its protocol message | ignored | stored (`settings`) |
-| `invite_link` | `GroupInfo` | ignored | **gap**: stored as `"reset"`, the link lost (L4) |
+| `invite_link` | `GroupInfo` | ignored | stored: `invite_link: "reset"`, the link as `link` |
 | `deleted`, `suspended`, `unsuspended` | `GroupInfo` | ignored | stored (`state`) |
 | `linked`, `unlinked` | `GroupInfo` | ignored | stored |
 | `picture` | `Picture` | ignored | stored |
 | `unknown` | `GroupInfo`'s unread changes, by tag | ignored | stored (`changed`) |
 | `call` | `CallOffer`, `CallAccept`, `CallTerminate`, `CallReject`, `CallOfferNotice` | ignored | stored |
-| `view.archived`, `view.muted`, `view.until` | `Archive`, `Mute`; history | ignored, **gap** (O1) | stored |
+| `view.archived`, `view.muted` | `Archive`, `Mute`; history | used: `conversations.extra` | stored |
+| `view.until` | `Mute` | ignored | stored |
 | `view.pinned`, `read`, `cleared`, `deleted`, `blocked`, `locked`, `favorite`, `labels` | `Pin`, `MarkChatAsRead`, `ClearChat`, `DeleteChat`, `Blocklist`, `AppState` (lock, favorites), `LabelAssociationChat` | ignored | stored |
-| `muted`, `archived`: the chat's marks on any other line | | ignored, **gap** (O1) | stored, the line's marks |
-| `members`, `admin`, `community` | the group's cached facts | ignored | stored with a change; **gap** on a line with none (L5) |
+| `muted`, `archived`: the chat's marks on any other line | | ignored: the line that moves them is a `view`, and messages carry them | stored, the line's marks |
+| `members`, `admin`, `community` | the group's cached facts | ignored | stored with a change; ignored on a line with none, as messages carry them |
 | `timestamp` | | ignored | the line's time |
-| `pinned`, `message`, `until`: a message pinned for everyone, or unpinned | `pinInChatMessage` | ignored | **gap**: dropped, the line says nothing `mapRoom` reads (L3) |
+| `pinned`, `message`, `until`: a message pinned for everyone, or unpinned | `pinInChatMessage` | ignored | stored: `pinned`, `until`; the line's `ref` is the message |
 
 What the bridge takes from these events and does not send:
 
@@ -174,12 +176,12 @@ What the bridge takes from these events and does not send:
 |---|---|---|---|
 | `connected` on pairing | sends | used: the account connected | used: `connected` |
 | `connected` on a reconnect | sends with `LINK_EVENTS` | used: the same upsert | used: `connected` |
-| `disconnected` | sends with `LINK_EVENTS` | **gap**: refused with a 400 (O2) | used: `unavailable` |
+| `disconnected` | sends with `LINK_EVENTS` | ignored: whatsmeow reconnects by itself | used: `unavailable` |
 | `logged_out` | sends | used: disconnected, with an issue | used: `signed_out` |
 | `temporary_ban` | sends | used: disconnected, with an issue | used: `suspended` |
-| `replaced` (`StreamReplaced`), two minutes later, unless the process ended or reconnected | sends | **gap**: refused with a 400 (O2) | **gap**: refused with a 400 (L2) |
-| `client_outdated` (`ClientOutdated`), once a process | sends | **gap**: refused with a 400 (O2) | **gap**: refused with a 400 (L2) |
-| A word the consumer does not know | | **gap**: refused with a 400 (O2) | **gap**: refused with a 400 (L2) |
+| `replaced` (`StreamReplaced`), two minutes later, unless the process ended or reconnected | sends | used: a warning in the organization's `logs`, the account's status left as is | used: `unavailable` |
+| `client_outdated` (`ClientOutdated`), once a process | sends | used: a warning in the organization's `logs`, the account's status left as is | used: `failing` |
+| A word the consumer does not know | | ignored | ignored |
 
 ## whatsmeow events the bridge takes with nothing to post
 
