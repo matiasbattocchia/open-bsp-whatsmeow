@@ -83,6 +83,7 @@ arm automation, while a room line informs and wakes nobody.
 | Post in a channel the account runs | sends, as the account's own | stored | stored |
 | Message through a broadcast list | sends, at the list's address | stored | stored, in the direct chat with its author |
 | Status (`status@broadcast`) | drops: not a conversation | – | – |
+| A reply to a status, in the direct chat | sends it, **gap**: `re_message_id` names a status never posted, and the status it answers (in the quote's `contextInfo`) is lost | stored | stored |
 | Post in a channel the account only follows | drops: not a conversation | – | – |
 | Sender key distribution, alone; an empty envelope | drops: no content | – | – |
 | Album announcement (`albumMessage`) | drops: no content, its photos are the messages | – | – |
@@ -196,8 +197,10 @@ What the bridge takes from these events and does not send:
 
 | Event | What it is | |
 |---|---|---|
-| `MediaRetry` | a sender's phone uploaded an expired medium again | later (B7) |
-| `PushName`, `BusinessName`, `UserAbout` | names and about text; pushnames already ride messages | later (B7) |
+| `MediaRetry` | a sender's phone uploaded an expired medium again | later |
+| `PushName`, `BusinessName` | a name that changed, seen on a message | none needed: every message carries its sender's name |
+| `UserAbout` | a contact's about text changed | not chased: whatsmeow sends it only while connected and keeps none of it |
+| `UserStatusMute` | the account muted a contact's statuses | none: Status is no conversation |
 | `Presence` | online and last seen; needs a subscription per contact | open |
 | `Star`, `DeleteForMe` | the account's own view of a message | open |
 | `IdentityChange` | a contact's keys changed | open |
