@@ -541,9 +541,12 @@ func (o *OpenBSP) UploadMedia(organizationAddress, name, mimeType string, data [
 // by itself, the pair bracketing the outage; `temporary_ban` when WhatsApp
 // bars the number for a while (extra: code, expire in seconds when it says);
 // `replaced` when another connection took the session over; `client_outdated`
-// when WhatsApp refuses this whatsmeow until the bridge is upgraded.
+// when WhatsApp refuses this whatsmeow until the bridge is upgraded; `profile`
+// with what WhatsApp shows of the account itself (extra.profile, a person's
+// profile's shape), read when the session connects, daily, and when WhatsApp
+// says its picture or about changed.
 type SessionEvent struct {
-	Event          string `json:"event"` // connected | disconnected | logged_out | temporary_ban | replaced | client_outdated
+	Event          string `json:"event"` // connected | disconnected | logged_out | temporary_ban | replaced | client_outdated | profile
 	OrganizationID string `json:"organization_id"`
 	Address        string `json:"address"`
 	// Empty for the org's shared inbox; set for a personal session.

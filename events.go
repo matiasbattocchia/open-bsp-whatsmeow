@@ -35,6 +35,9 @@ func (m *Manager) handleEvent(session *Session, evt any) {
 		} else if session.Client.Store.ID != nil {
 			m.completePairing(session, *session.Client.Store.ID)
 		}
+		if session.Address != "" {
+			m.watchOwnProfile(session)
+		}
 
 	case *events.Disconnected:
 		// Fires only on an unexpected drop — whatsmeow reconnects by itself
@@ -159,6 +162,10 @@ func (m *Manager) handleEvent(session *Session, evt any) {
 		if change, ok := pictureChange(session, v); ok {
 			m.postRoom(session, change)
 		}
+		m.profileChanged(session, v.JID)
+
+	case *events.UserAbout:
+		m.profileChanged(session, v.JID)
 
 	case *events.Archive, *events.Mute, *events.Pin, *events.MarkChatAsRead,
 		*events.ClearChat, *events.DeleteChat, *events.LabelAssociationChat, *events.Star:

@@ -209,9 +209,13 @@ Working end to end:
   stored through `/media` like any medium, and fetched again only when
   `picture_id` changes), `lid`, `devices` (how many), `read_at`, each
   present, empty when WhatsApp says nothing — and posts
-  it on the contacts feed as `extra.profile`; again whenever
+  it on the contacts feed as `extra.profile`; again when WhatsApp says the
+  picture or the about of somebody it read changed, and whenever
   `GET /profiles` asks. Reads go out 20 people every 10 seconds, so a
-  pairing's history does not burst
+  pairing's history does not burst. The account's own profile, in the same
+  shape, goes to management as the `profile` session event: read when the
+  session connects, daily since, and when WhatsApp says its picture or about
+  changed
 - QR + phone-code pairing with rotation polling, logout, session-death
   (`logged_out`) notification to management, and `temporary_ban`,
   `client_outdated` (WhatsApp refuses this whatsmeow) and `replaced` (another

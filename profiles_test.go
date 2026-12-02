@@ -11,6 +11,7 @@ import (
 	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/proto/waVnameCert"
 	"go.mau.fi/whatsmeow/types"
+	"go.mau.fi/whatsmeow/types/events"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -153,5 +154,130 @@ func TestAProfilePictureIsKeptThroughMedia(t *testing.T) {
 	none, _ := m.postProfiles(ctx, session, []queuedPerson{ana})
 	if none[ana.address].Picture != "" || len(fetched) != 2 {
 		t.Errorf("no picture = %+v %v", none, fetched)
+	}
+}
+
+// sessionEvents is every session event the receiver had, by its word.
+func (r *batchReceiver) sessionEvents(event string) []SessionEvent {
+	_, bodies := r.seen()
+	var heard []SessionEvent
+	for _, body := range bodies {
+		var evt SessionEvent
+		if json.Unmarshal([]byte(body), &evt) == nil && evt.Event == event {
+			heard = append(heard, evt)
+		}
+	}
+	return heard
+}
+
+// The account's own profile is posted as the `profile` session event, its
+// picture kept through /media: read when due, not again within the day unless
+// WhatsApp said it changed.
+func TestTheAccountsOwnProfileIsASessionEvent(t *testing.T) {
+	m, session, r := readingHarness(t)
+	self := types.NewJID(session.Address, types.DefaultUserServer)
+	var asked int
+	m.userInfo = func(_ context.Context, _ *Session, jids []types.JID) (map[types.JID]types.UserInfo, error) {
+		asked++
+		if len(jids) != 1 || jids[0] != self {
+			t.Errorf("asked about %v, want the account", jids)
+		}
+		return map[types.JID]types.UserInfo{self: {Status: "abierto de 9 a 18", PictureID: "o1"}}, nil
+	}
+	var fetched int
+	m.fetchPicture = func(context.Context, *Session, types.JID) ([]byte, string, error) {
+		fetched++
+		return []byte("jpeg"), "image/jpeg", nil
+	}
+
+	m.readOwnProfile(session, false)
+	heard := r.sessionEvents("profile")
+	if len(heard) != 1 || heard[0].Address != session.Address {
+		t.Fatalf("profile events = %+v", heard)
+	}
+	raw, _ := json.Marshal(heard[0].Extra["profile"])
+	var profile ProfileData
+	_ = json.Unmarshal(raw, &profile)
+	if profile.About != "abierto de 9 a 18" || profile.Picture != "internal://media/1" || profile.ReadAt == "" {
+		t.Errorf("profile = %+v", profile)
+	}
+
+	m.readOwnProfile(session, false)
+	if asked != 1 {
+		t.Errorf("a profile read within the day was read again: %d reads", asked)
+	}
+	m.readOwnProfile(session, true)
+	if asked != 2 || len(r.sessionEvents("profile")) != 2 || fetched != 1 {
+		t.Errorf("a change: %d reads, %d events, %d fetches", asked, len(r.sessionEvents("profile")), fetched)
+	}
+}
+
+// WhatsApp saying a picture or an about changed reads it again: the account's
+// own at once, a person's the account read before in the queue, a person it
+// never read not at all.
+func TestAChangeSaidOfAProfileReadsItAgain(t *testing.T) {
+	m, session, r := readingHarness(t)
+	m.profileTick = 30 * time.Millisecond
+	m.sessions = map[string]*Session{session.Address: session}
+	self := types.NewJID(session.Address, types.DefaultUserServer)
+	stranger := types.NewJID("5491100000077", types.DefaultUserServer)
+
+	var (
+		mu    sync.Mutex
+		asked []types.JID
+	)
+	m.userInfo = func(_ context.Context, _ *Session, jids []types.JID) (map[types.JID]types.UserInfo, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		asked = append(asked, jids...)
+		infos := map[types.JID]types.UserInfo{}
+		for _, jid := range jids {
+			infos[jid] = types.UserInfo{Status: "nuevo " + jid.User}
+		}
+		return infos, nil
+	}
+	if err := m.store.SaveProfileRead(context.Background(), session.Address, anaJID.User, roomAt, "", ""); err != nil {
+		t.Fatal(err)
+	}
+
+	m.handleEvent(session, &events.UserAbout{JID: stranger, Status: "hola"})
+	m.handleEvent(session, &events.Picture{JID: anaJID, PictureID: "p9"})
+	m.handleEvent(session, &events.UserAbout{JID: anaJID, Status: "otra"})
+	m.handleEvent(session, &events.Picture{JID: self})
+
+	deadline := time.Now().Add(5 * time.Second)
+	var reread bool
+	for !reread && time.Now().Before(deadline) {
+		batches, _ := r.seen()
+		for _, batch := range batches {
+			for _, contact := range batch.Contacts {
+				reread = reread || contact.Address == anaJID.User
+			}
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	for len(r.sessionEvents("profile")) == 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !reread {
+		t.Error("a person read before was not read again")
+	}
+	if len(r.sessionEvents("profile")) != 1 {
+		t.Error("the account's own change did not read its profile")
+	}
+	time.Sleep(20 * time.Millisecond)
+	mu.Lock()
+	defer mu.Unlock()
+	var anas int
+	for _, jid := range asked {
+		if jid == stranger {
+			t.Errorf("a person never read was read: %v", asked)
+		}
+		if jid == anaJID {
+			anas++
+		}
+	}
+	if anas != 1 {
+		t.Errorf("two changes said of one person read them %d times: %v", anas, asked)
 	}
 }

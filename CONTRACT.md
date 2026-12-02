@@ -171,7 +171,7 @@ What the bridge takes from these events and does not send:
 | Item | Bridge | OpenBSP | liquen |
 |---|---|---|---|
 | `contacts`: a pushname heard live or in history | sends | used: `contacts_addresses.extra` | used: name cache; the account's own name onto its connection |
-| `contacts`: a person's profile, `extra.profile` (`about`, `verified_name`, `verified_level`, `picture_id`, `picture`, `lid`, `devices`, `read_at`), read the first time the account meets them and whenever `GET /profiles` asks | sends, the picture's thumbnail through `/media` | used: `contacts_addresses.extra.profile`, the picture in storage | ignored: the feed is a name cache there; the picture is stored |
+| `contacts`: a person's profile, `extra.profile` (`about`, `verified_name`, `verified_level`, `picture_id`, `picture`, `lid`, `devices`, `read_at`), read the first time the account meets them, again when WhatsApp says their picture or about changed (`Picture`, `UserAbout`) if the account read them before, and whenever `GET /profiles` asks | sends, the picture's thumbnail through `/media` | used: `contacts_addresses.extra.profile`, the picture in storage | ignored: the feed is a name cache there; the picture is stored |
 | `typing` (`ChatPresence`) | sends | ignored | used: `status.typing` on the chat's newest lines |
 | Media bytes | sends to `/media` | stored | stored |
 
@@ -186,6 +186,7 @@ What the bridge takes from these events and does not send:
 | `temporary_ban` | sends | used: disconnected, with an issue | used: `suspended` |
 | `replaced` (`StreamReplaced`), two minutes later, unless the process ended or reconnected | sends | used: disconnected, with the issue `replaced` | used: `unavailable` |
 | `client_outdated` (`ClientOutdated`), once a process | sends | used: disconnected, with the issue `outdated` | used: `failing` |
+| `profile`: the account's own, `extra.profile` in a person's profile's shape, read when the session connects, daily since, and when WhatsApp says its picture or about changed (`Picture`, `UserAbout`) | sends, the picture's thumbnail through `/media` | used: `organizations_addresses.extra.profile`, the picture in storage | ignored |
 | A word the consumer does not know | | ignored | ignored |
 
 ## whatsmeow events the bridge takes with nothing to post
@@ -203,7 +204,6 @@ What the bridge takes from these events and does not send:
 |---|---|---|
 | `MediaRetry` | a sender's phone uploaded an expired medium again; asked with `SendMediaRetryReceipt` | **gap**: an expired medium stays a placeholder |
 | `PushName`, `BusinessName` | a name that changed, seen on a message | **gap**: the change is not posted; the new name rides the message |
-| `UserAbout` | a contact's about text changed | used by nothing: whatsmeow sends it only while connected and keeps none of it; the profile read says the about text |
 | `UserStatusMute` | the account muted a contact's statuses | none: Status is no conversation |
 | `Presence` | online and last seen; needs a subscription per contact | **gap** |
 | `DeleteForMe` | the account deleted a message from its own devices only | **gap** |

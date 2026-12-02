@@ -101,8 +101,13 @@ type Session struct {
 	// WhatsApp refused this session's client as outdated, and the receiver heard.
 	outdated atomic.Bool
 
-	// The people waiting for their profile's first read (profiles.go).
+	// The people waiting for their profile's first read, or for another since
+	// WhatsApp said it changed (profiles.go).
 	profiles profileQueue
+
+	// The account's own profile: when it was last read, and whether a watch
+	// reads it daily (profiles.go).
+	own ownProfile
 }
 
 // noteGroup keeps what a read of a group says: its subject, the namespace it
