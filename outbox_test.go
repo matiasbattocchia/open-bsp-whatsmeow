@@ -115,11 +115,13 @@ func assertPosts(t *testing.T, got []string, want ...string) {
 	}
 }
 
-// A session's batches arrive in the order they happened, and a batch the receiver
-// could not take yet holds the ones behind it rather than being overtaken.
-func TestOutboxDeliversInOrderThroughOutages(t *testing.T) {
+// A batch the receiver could not take yet waits out its own backoff, and the ones
+// behind it go on meanwhile.
+func TestOutboxDeliversPastABatchItCannotPostYet(t *testing.T) {
 	o, st := testOutbox(t)
-	r := newScriptedReceiver(t, http.StatusServiceUnavailable, http.StatusGatewayTimeout)
+	DELIVERY_BACKOFF = []time.Duration{50 * time.Millisecond}
+	r := newScriptedReceiver(t)
+	r.always = map[string]int{"a": http.StatusServiceUnavailable}
 	session := sessionFor(o, r)
 
 	for _, id := range []string{"a", "b", "c"} {
@@ -128,7 +130,20 @@ func TestOutboxDeliversInOrderThroughOutages(t *testing.T) {
 		}
 	}
 
-	assertPosts(t, waitFor(t, st, r, 5), "a", "a", "a", "b", "c")
+	deadline := time.Now().Add(5 * time.Second)
+	for len(r.received()) < 3 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	assertPosts(t, r.received()[:3], "a", "b", "c")
+
+	r.mu.Lock()
+	delete(r.always, "a")
+	r.mu.Unlock()
+
+	got := waitFor(t, st, r, 4)
+	if got[len(got)-1] != "a" {
+		t.Fatalf("posts = %v, want a delivered last, once the receiver takes it", got)
+	}
 }
 
 // A refusal is the receiver's last word on that batch: it is dropped, and the lane
@@ -144,8 +159,8 @@ func TestOutboxDropsWhatTheReceiverRefuses(t *testing.T) {
 	assertPosts(t, waitFor(t, st, r, 2), "capped", "next")
 }
 
-// A 500 is retried while it may be a blip; one that outlasts FAULT_WINDOW is a batch
-// the receiver will never take, and the lane behind it must not wait forever.
+// A 500 is retried while it may be a blip, without holding the batches behind it; one
+// that outlasts FAULT_WINDOW is a batch the receiver will never take, and is dropped.
 func TestOutboxGivesUpOnAPersistentFault(t *testing.T) {
 	o, st := testOutbox(t)
 	FAULT_WINDOW = 20 * time.Millisecond
@@ -157,13 +172,13 @@ func TestOutboxGivesUpOnAPersistentFault(t *testing.T) {
 	_ = o.Deliver(session, batchOf("poison"))
 	_ = o.Deliver(session, batchOf("next"))
 
-	got := waitFor(t, st, r, 2)
-	if got[len(got)-1] != "next" {
-		t.Fatalf("posts = %v, want the poison batch dropped and then next", got)
+	got := waitFor(t, st, r, 3)
+	if got[0] != "poison" || got[1] != "next" {
+		t.Fatalf("posts = %v, want next posted right after poison first failed", got)
 	}
-	for _, id := range got[:len(got)-1] {
+	for _, id := range got[2:] {
 		if id != "poison" {
-			t.Fatalf("posts = %v, want only poison retries before next", got)
+			t.Fatalf("posts = %v, want only poison retries after next", got)
 		}
 	}
 }

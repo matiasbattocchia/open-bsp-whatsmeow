@@ -20,10 +20,12 @@ import (
 // own is posted again on DELIVERY_BACKOFF. The rows live in the session store,
 // so a restart resumes where the last process stopped.
 //
-// Order is the session's: a lane never posts a row while an older one is owed,
-// so an edit never lands before its original and a receipt never before its
-// message. The webhook upserts on external_id, so a batch posted twice — a
-// timeout the receiver went on to finish — is one batch.
+// A lane posts its oldest row that is due. One that failed waits out its own
+// backoff while the rows behind it go on, so a batch the receiver cannot take yet
+// holds up nothing. Arrival order is not the lane's to keep: each row carries its
+// own timestamps, and OpenBSP keeps a change that comes before its message (an
+// edit, a revoke, a receipt). The webhook upserts on external_id, so a batch posted
+// twice — a timeout the receiver went on to finish — is one batch.
 type Outbox struct {
 	db      *sql.DB
 	openbsp *OpenBSP
@@ -50,8 +52,8 @@ var DELIVERY_BACKOFF = []time.Duration{
 // DELIVERY_WINDOW is how long a row is owed: an outage longer than this costs the
 // messages it held, the same 12 hours the dispatch cron gives an outbound row.
 // FAULT_WINDOW is how long a row the receiver keeps answering 500 for is owed. A 500
-// is the webhook throwing — a database blip clears in minutes, a batch it cannot read
-// never does — and the lane behind it waits for as long as it is retried.
+// is the webhook throwing: a database blip clears in minutes, a batch it cannot read
+// never does.
 var (
 	DELIVERY_WINDOW = 12 * time.Hour
 	FAULT_WINDOW    = 5 * time.Minute
@@ -142,27 +144,78 @@ type outboxRow struct {
 	queuedAt   time.Time
 }
 
-// head is address's oldest row, or nil when the lane owes nothing.
-func (o *Outbox) head(address string) (*outboxRow, error) {
+// retry is what a lane knows of a row it could not post yet. It lives in the lane:
+// a restart posts every owed row again at once, which a receiver that upserts takes.
+type retry struct {
+	failed     int
+	next       time.Time
+	faultSince time.Time
+}
+
+// due is address's oldest row whose retry is not still waiting, or nil with how long
+// until the soonest one is (negative when the lane owes nothing).
+func (o *Outbox) due(address string, retries map[int64]*retry) (*outboxRow, time.Duration, error) {
+	rows, err := o.db.Query(`select id from bridge_outbox where address = $1 order by id`, address)
+	if err != nil {
+		return nil, 0, err
+	}
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return nil, 0, err
+		}
+		ids = append(ids, id)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, 0, err
+	}
+
+	owed := make(map[int64]bool, len(ids))
+	pick, soonest := int64(-1), time.Duration(-1)
+	now := time.Now()
+	for _, id := range ids {
+		owed[id] = true
+		r := retries[id]
+		if r == nil || !r.next.After(now) {
+			if pick < 0 {
+				pick = id
+			}
+			continue
+		}
+		if wait := r.next.Sub(now); soonest < 0 || wait < soonest {
+			soonest = wait
+		}
+	}
+	for id := range retries {
+		if !owed[id] {
+			delete(retries, id)
+		}
+	}
+	if pick < 0 {
+		return nil, soonest, nil
+	}
+
 	var (
-		row      outboxRow
+		row      = outboxRow{id: pick}
 		payload  string
 		queuedAt int64
 	)
-	err := o.db.QueryRow(`
-		select id, webhook_url, payload, queued_at from bridge_outbox
-		where address = $1 order by id limit 1`,
-		address,
-	).Scan(&row.id, &row.webhookURL, &payload, &queuedAt)
+	err = o.db.QueryRow(`
+		select webhook_url, payload, queued_at from bridge_outbox where id = $1`,
+		pick,
+	).Scan(&row.webhookURL, &payload, &queuedAt)
 	if err == sql.ErrNoRows {
-		return nil, nil
+		return o.due(address, retries)
 	}
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	row.payload = []byte(payload)
 	row.queuedAt = time.UnixMilli(queuedAt)
-	return &row, nil
+	return &row, 0, nil
 }
 
 func (o *Outbox) remove(id int64) error {
@@ -170,22 +223,29 @@ func (o *Outbox) remove(id int64) error {
 	return err
 }
 
-// drain is address's lane: post the head, settle it, repeat; sleep when there is none.
+// drain is address's lane: post the oldest due row and settle it, repeat; with none
+// due, wait for a wake or the soonest retry.
 func (o *Outbox) drain(address string, lane <-chan struct{}) {
-	failed := 0
-	var faultSince time.Time
+	retries := make(map[int64]*retry)
+	readFailed := 0
 
 	for {
-		row, err := o.head(address)
+		row, wait, err := o.due(address, retries)
 		if err != nil {
 			o.log.Errorf("Read outbox for %s failed: %v", address, err)
-			time.Sleep(deliveryWait(failed))
-			failed++
+			time.Sleep(deliveryWait(readFailed))
+			readFailed++
 			continue
 		}
+		readFailed = 0
 		if row == nil {
-			<-lane
+			awaitWake(lane, wait)
 			continue
+		}
+
+		r := retries[row.id]
+		if r == nil {
+			r = &retry{}
 		}
 
 		err = o.openbsp.at(row.webhookURL).postJSON(webhookPath, row.payload)
@@ -195,14 +255,14 @@ func (o *Outbox) drain(address string, lane <-chan struct{}) {
 		case refused:
 			o.log.Errorf("Receiver refused batch %d for %s, dropping it: %v", row.id, address, err)
 		case faulted:
-			if faultSince.IsZero() {
-				faultSince = time.Now()
+			if r.faultSince.IsZero() {
+				r.faultSince = time.Now()
 			}
-			if time.Since(faultSince) < FAULT_WINDOW {
+			if time.Since(r.faultSince) < FAULT_WINDOW {
 				settled = false
 			} else {
 				o.log.Errorf("Receiver kept failing batch %d for %s since %s, dropping it: %v",
-					row.id, address, faultSince.Format(time.RFC3339), err)
+					row.id, address, r.faultSince.Format(time.RFC3339), err)
 			}
 		case unreachable:
 			if time.Since(row.queuedAt) < DELIVERY_WINDOW {
@@ -214,21 +274,35 @@ func (o *Outbox) drain(address string, lane <-chan struct{}) {
 		}
 
 		if !settled {
-			wait := deliveryWait(failed)
-			failed++
+			wait := deliveryWait(r.failed)
+			r.failed++
+			r.next = time.Now().Add(wait)
+			retries[row.id] = r
 			o.log.Warnf("Post batch %d for %s failed (attempt %d), retrying in %s: %v",
-				row.id, address, failed, wait, err)
-			time.Sleep(wait)
+				row.id, address, r.failed, wait, err)
 			continue
 		}
 
+		delete(retries, row.id)
 		if err := o.remove(row.id); err != nil {
 			// Posted again on the next look; the receiver upserts, so twice is once.
 			o.log.Errorf("Remove batch %d for %s failed: %v", row.id, address, err)
-			time.Sleep(deliveryWait(failed))
+			retries[row.id] = &retry{failed: 1, next: time.Now().Add(deliveryWait(0))}
 		}
-		failed = 0
-		faultSince = time.Time{}
+	}
+}
+
+// awaitWake returns on a wake, or once wait is over; a negative wait is a wake alone.
+func awaitWake(lane <-chan struct{}, wait time.Duration) {
+	if wait < 0 {
+		<-lane
+		return
+	}
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	select {
+	case <-lane:
+	case <-timer.C:
 	}
 }
 
