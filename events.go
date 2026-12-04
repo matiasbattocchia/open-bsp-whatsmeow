@@ -1055,8 +1055,9 @@ func (m *Manager) openReaction(
 }
 
 // handleProtocolMessage translates edits and revokes into the webhook's
-// edits/revokes arrays (applied as in-place updates keyed by the ORIGINAL
-// external id), and a direct chat's disappearing timer into its room's line.
+// edits/revokes arrays (keyed by the ORIGINAL external id, and carrying its chat
+// and sender, so the consumer can keep one that comes before its original), and
+// a direct chat's disappearing timer into its room's line.
 // Other protocol messages (app state, key distribution, ...) are internal
 // noise and ignored.
 func (m *Manager) handleProtocolMessage(session *Session, evt *events.Message, pm *waE2E.ProtocolMessage) {

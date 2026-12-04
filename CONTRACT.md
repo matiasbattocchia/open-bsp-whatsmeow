@@ -123,11 +123,11 @@ The bridge sends each field when it knows it.
 
 | Item | Bridge | OpenBSP | liquen |
 |---|---|---|---|
-| Edit (`MESSAGE_EDIT`, plain or secret-encrypted) | sends `edits` | used: the original's `content.text`, `content.mentions` and `status.edited`, a row of its own when the original never arrived; `external_id`, marks and facts ignored | stored, its own line |
+| Edit (`MESSAGE_EDIT`, plain or secret-encrypted) | sends `edits` | used: the original's `content.text`, `content.mentions` and `status.edited`; before the original, the row the original lands on, keeping the edited text; `external_id`, marks and facts ignored | stored, its own line |
 | Edit the bridge cannot read: new content with no text, or a secret it cannot open | sends `unsupported` `edit` under its own id, `re_message_id` the original, as the Cloud API does | stored | stored |
 | Secret-encrypted edit of an event or a poll | sends `unsupported` `edit`, `re_message_id` the original | stored | stored |
 | Any other secret-encrypted change (a scheduled message, …) | sends `unsupported` `secretEncrypted`, `re_message_id` the original | stored | stored |
-| Revoke | sends `revokes` | used: the original's `status.deleted`; `external_id`, chat and sender ignored | stored, its own line |
+| Revoke | sends `revokes` | used: the original's `status.deleted`; before the original, an empty row in its chat the original lands on, which stays deleted; `external_id` ignored | stored, its own line |
 | Receipt: delivered, read, read-self | sends `statuses` | used: merged into the row's `status` | used: merged into the line's status |
 | Receipt: played, played-self (a voice note heard, a view-once medium opened) | sends `statuses`, `played` | used: merged into the row's `status`, shown as read | used: the `played` stage past `read`, stamped `played_at` |
 | Receipt: retry, sender, server-error, inactive, peer_msg, hist_sync | drops: no content, the devices' own bookkeeping | – | – |
