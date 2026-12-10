@@ -1223,7 +1223,11 @@ const contactLimit = 25
 
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 	if err := s.manager.Logout(r.Context(), r.PathValue("address")); err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		status := http.StatusInternalServerError
+		if errors.Is(err, errUnknownSession) {
+			status = http.StatusNotFound
+		}
+		http.Error(w, err.Error(), status)
 		return
 	}
 	writeJSON(w, map[string]any{})

@@ -120,7 +120,8 @@ services:
   writes to it: `{on_whatsapp, name?, profile?}`, `name` a business's verified
   name else the pushname the session holds. `profile` is read afresh and
   posted on the contacts feed too (below).
-- `DELETE /sessions/{address}` — logout + delete device.
+- `DELETE /sessions/{address}` — logout + delete device; 404 for a session
+  the bridge does not hold (WhatsApp logged it out already, or it never paired).
 - The groups, on the session `{address}`; `{group}` is the group's JID, the
   `conversation_address` its messages carry. Members are canonical phone
   digits both ways. Each call answers when WhatsApp has; the group stays

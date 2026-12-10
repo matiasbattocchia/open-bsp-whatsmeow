@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"sync"
 	"sync/atomic"
@@ -733,11 +734,16 @@ func (m *Manager) Status(address string) *SessionStatus {
 	}
 }
 
+// errUnknownSession is a logout for a session this bridge does not hold: one
+// WhatsApp logged out already, or never paired. The caller asked for what is
+// not there; nothing failed.
+var errUnknownSession = errors.New("unknown session")
+
 // Logout unpairs the device and removes it from the session store.
 func (m *Manager) Logout(ctx context.Context, address string) error {
 	session := m.Get(address)
 	if session == nil {
-		return fmt.Errorf("unknown session %s", address)
+		return fmt.Errorf("%w %s", errUnknownSession, address)
 	}
 
 	if err := session.Client.Logout(ctx); err != nil {
