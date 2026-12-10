@@ -275,10 +275,32 @@ func (s *Store) GetMapping(ctx context.Context, deviceJID string) (*SessionMappi
 	return &m, nil
 }
 
-func (s *Store) DeleteMapping(ctx context.Context, deviceJID string) error {
-	_, err := s.DB.ExecContext(ctx,
-		`delete from bridge_sessions where device_jid = $1`, deviceJID)
-	return err
+// ForgetAccount drops what the bridge keeps for an account whose device is gone:
+// its mapping, the polls and choices its messages carried, the votes on its polls
+// and the profiles it read. OpenBSP holds the history, so a new pairing of the
+// number starts with none of it. Every such row is keyed by an external id, which
+// opens with the account's own number (externalID), or by the account itself.
+// The account's outbox rows stay: they are messages OpenBSP is still owed.
+func (s *Store) ForgetAccount(ctx context.Context, deviceJID, address string) error {
+	tx, err := s.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	ids := "wmw." + address + ".%"
+	for _, statement := range []struct{ query, arg string }{
+		{`delete from bridge_sessions where device_jid = $1`, deviceJID},
+		{`delete from bridge_polls where external_id like $1`, ids},
+		{`delete from bridge_poll_votes where poll_id like $1`, ids},
+		{`delete from bridge_interactive where external_id like $1`, ids},
+		{`delete from bridge_profiles where account = $1`, address},
+	} {
+		if _, err := tx.ExecContext(ctx, statement.query, statement.arg); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 // SavePoll keeps a poll's question and options. A poll never changes once sent,

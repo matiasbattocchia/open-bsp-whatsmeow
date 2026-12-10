@@ -751,23 +751,21 @@ func (m *Manager) Logout(ctx context.Context, address string) error {
 	}
 
 	if err := m.forget(ctx, session); err != nil {
-		return fmt.Errorf("delete mapping: %w", err)
+		return fmt.Errorf("forget: %w", err)
 	}
 
 	return nil
 }
 
 // forget drops everything this bridge keeps about a session whose device is
-// gone: the mapping row, so boot stops looking for a device that no longer
-// exists, and the live entry, so a dispatch for the address is answered
-// "unknown" — which it now is — rather than "not connected".
+// gone: the live entry, so a dispatch for the address is answered "unknown" —
+// which it now is — rather than "not connected"; the mapping row, so boot stops
+// looking for a device that no longer exists; and the account's rows in the
+// bridge's tables (Store.ForgetAccount). Its outbox rows are still delivered.
 func (m *Manager) forget(ctx context.Context, session *Session) error {
 	m.mu.Lock()
 	delete(m.sessions, session.Address)
 	m.mu.Unlock()
 
-	if session.DeviceJID == "" {
-		return nil
-	}
-	return m.store.DeleteMapping(ctx, session.DeviceJID)
+	return m.store.ForgetAccount(ctx, session.DeviceJID, session.Address)
 }

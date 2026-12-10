@@ -122,6 +122,9 @@ services:
   posted on the contacts feed too (below).
 - `DELETE /sessions/{address}` — logout + delete device; 404 for a session
   the bridge does not hold (WhatsApp logged it out already, or it never paired).
+  A logout, asked for or WhatsApp's, drops what the bridge keeps for the
+  account (polls, choices, votes, profiles read) but the batches it still
+  owes the receiver.
 - The groups, on the session `{address}`; `{group}` is the group's JID, the
   `conversation_address` its messages carry. Members are canonical phone
   digits both ways. Each call answers when WhatsApp has; the group stays
@@ -164,10 +167,10 @@ Working end to end:
 - Polls and votes in — DataPart kind `poll` (`question`, `options`,
   `selectable_count`, 0 = any number) and `poll_vote` (`question`, `selected`,
   `re_message_id` the poll; each replaces the voter's last, empty =
-  withdrawn). A vote reads only on a poll the bridge saw: its choices are
-  hashes, matched against the options kept in `bridge_polls`, which also keep
-  an option added later. A vote on a poll it never saw is `unsupported`
-  `pollUpdate`, its `re_message_id` the poll
+  withdrawn). A vote reads only on a poll the bridge saw since the account
+  paired: its choices are hashes, matched against the options kept in
+  `bridge_polls`, which also keep an option added later. A vote on a poll it
+  never saw is `unsupported` `pollUpdate`, its `re_message_id` the poll
 - Orders in — DataPart kind `order`, the Cloud API's shape (`catalog_id`,
   `product_items` with `product_retailer_id`, `name`, `quantity`,
   `item_price`, `currency`; `text`, the buyer's note), its items fetched with

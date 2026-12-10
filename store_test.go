@@ -83,13 +83,85 @@ func TestSQLiteStoreRoundTrip(t *testing.T) {
 		t.Fatalf("GetMapping after update = %+v (err %v), want address %s", got, err, m.Address)
 	}
 
-	if err := st.DeleteMapping(ctx, m.DeviceJID); err != nil {
-		t.Fatalf("DeleteMapping: %v", err)
+	if err := st.ForgetAccount(ctx, m.DeviceJID, m.Address); err != nil {
+		t.Fatalf("ForgetAccount: %v", err)
 	}
 	if got, err = st.GetMapping(ctx, m.DeviceJID); err != nil {
-		t.Fatalf("GetMapping after delete: %v", err)
+		t.Fatalf("GetMapping after forget: %v", err)
 	} else if got != nil {
-		t.Fatalf("GetMapping after delete = %+v, want nil", got)
+		t.Fatalf("GetMapping after forget = %+v, want nil", got)
+	}
+}
+
+// A logged-out account leaves nothing in the bridge's tables but the batches it
+// still owes OpenBSP, and takes nothing of another account's — not even one whose
+// number starts with its own.
+func TestForgetAccountDropsItsRowsAndNoOneElses(t *testing.T) {
+	ctx := context.Background()
+	st, err := OpenStore(ctx, "file:"+filepath.Join(t.TempDir(), "bridge.db"), waLog.Noop)
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+	}
+	defer st.DB.Close()
+
+	gone, kept := "5491100000000", "54911000000001"
+	now := time.Now()
+	for _, address := range []string{gone, kept} {
+		poll := externalID(address, "5491122222222", address, "POLL")
+		if err := st.SaveMapping(ctx, SessionMapping{
+			DeviceJID: address + ".0:1@s.whatsapp.net", OrganizationID: "org", Address: address,
+		}); err != nil {
+			t.Fatalf("SaveMapping: %v", err)
+		}
+		if err := st.SavePoll(ctx, poll, PollData{Question: "¿Sí?", Options: []string{"Sí", "No"}}); err != nil {
+			t.Fatalf("SavePoll: %v", err)
+		}
+		if err := st.SaveVote(ctx, poll, "5491122222222", []string{"Sí"}, now); err != nil {
+			t.Fatalf("SaveVote: %v", err)
+		}
+		interactive := externalID(address, "5491122222222", address, "MENU")
+		if err := st.SaveInteractive(ctx, interactive, json.RawMessage(`{"body":"Elegí"}`)); err != nil {
+			t.Fatalf("SaveInteractive: %v", err)
+		}
+		if err := st.SaveProfileRead(ctx, address, "5491122222222", now, "1", "internal://media/x"); err != nil {
+			t.Fatalf("SaveProfileRead: %v", err)
+		}
+		if _, err := st.DB.ExecContext(ctx, `
+			insert into bridge_outbox (address, webhook_url, payload, queued_at)
+			values ($1, '', '{}', $2)`, address, now.UnixMilli()); err != nil {
+			t.Fatalf("queue a batch: %v", err)
+		}
+	}
+
+	if err := st.ForgetAccount(ctx, gone+".0:1@s.whatsapp.net", gone); err != nil {
+		t.Fatalf("ForgetAccount: %v", err)
+	}
+
+	count := func(query, arg string) int {
+		t.Helper()
+		var n int
+		if err := st.DB.QueryRowContext(ctx, query, arg).Scan(&n); err != nil {
+			t.Fatalf("%s: %v", query, err)
+		}
+		return n
+	}
+	for _, c := range []struct {
+		table, query string
+		gone         int // rows left for the forgotten account
+	}{
+		{"bridge_sessions", `select count(*) from bridge_sessions where address = $1`, 0},
+		{"bridge_polls", `select count(*) from bridge_polls where external_id like 'wmw.' || $1 || '.%'`, 0},
+		{"bridge_poll_votes", `select count(*) from bridge_poll_votes where poll_id like 'wmw.' || $1 || '.%'`, 0},
+		{"bridge_interactive", `select count(*) from bridge_interactive where external_id like 'wmw.' || $1 || '.%'`, 0},
+		{"bridge_profiles", `select count(*) from bridge_profiles where account = $1`, 0},
+		{"bridge_outbox", `select count(*) from bridge_outbox where address = $1`, 1},
+	} {
+		if n := count(c.query, gone); n != c.gone {
+			t.Errorf("%s: %d rows left for the forgotten account, want %d", c.table, n, c.gone)
+		}
+		if n := count(c.query, kept); n != 1 {
+			t.Errorf("%s: %d rows left for the other account, want 1", c.table, n)
+		}
 	}
 }
 
