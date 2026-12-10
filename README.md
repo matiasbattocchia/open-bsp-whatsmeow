@@ -215,7 +215,7 @@ Working end to end:
 - Contact pushnames, and profiles: the first time an account meets somebody
   (their message, or its own to them) it reads their profile — `about`,
   `verified_name`, `verified_level`, `picture_id`, `picture` (the thumbnail,
-  stored through `/media` like any medium, and fetched again only when
+  stored through `/media` with `folder=pictures`, and fetched again only when
   `picture_id` changes), `lid`, `devices` (how many), `read_at`, each
   present, empty when WhatsApp says nothing — and posts
   it on the contacts feed as `extra.profile`; again when WhatsApp says the

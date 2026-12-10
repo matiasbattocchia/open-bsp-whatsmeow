@@ -16,7 +16,9 @@ what a consumer does with it, changes its row in the same commit. A cell marked
   `rooms`, `edits`, `revokes` and `typing`; `history` marks the pairing's
   import. Delivered through the outbox, oldest first per session.
 - `POST /whatsapp-web-webhook/media`: a medium's bytes, posted before the batch
-  that names them; answers the `uri` its file part carries.
+  that names them; answers the `uri` its file part carries. A profile picture
+  goes with `folder=pictures`: a message holds a medium, a profile its picture,
+  and the receiver keeps each while its holder does.
 - `POST /whatsapp-web-management/sessions/events`: a session's lifecycle word,
   posted directly.
 
@@ -173,7 +175,7 @@ What the bridge takes from these events and does not send:
 | `contacts`: a pushname heard live or in history | sends | used: `contacts_addresses.extra` | used: name cache; the account's own name onto its connection |
 | `contacts`: a person's profile, `extra.profile` (`about`, `verified_name`, `verified_level`, `picture_id`, `picture`, `lid`, `devices`, `read_at`), read the first time the account meets them, again when WhatsApp says their picture or about changed (`Picture`, `UserAbout`) if the account read them before, and whenever `GET /profiles` asks | sends, the picture's thumbnail through `/media` | used: `contacts_addresses.extra.profile`, the picture in storage | ignored: the feed is a name cache there; the picture is stored |
 | `typing` (`ChatPresence`) | sends | ignored | used: `status.typing` on the chat's newest lines |
-| Media bytes | sends to `/media` | stored | stored |
+| Media bytes | sends to `/media`; a profile picture with `folder=pictures` | stored, a picture with the pictures | stored |
 
 ## Session events
 

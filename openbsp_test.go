@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -125,5 +126,32 @@ func TestAtAimsOneClientPerReceiver(t *testing.T) {
 	none := NewOpenBSP(&Config{BridgeToken: "t"})
 	if none.Base() != "" || none.at("http://localhost:8793").Base() != "http://localhost:8793" {
 		t.Fatal("an unset OPENBSP_URL is an empty base until a session names one")
+	}
+}
+
+// A profile picture is stored in the receiver's folder for pictures; a medium
+// names none, and the receiver files it as an attachment.
+func TestUploadPictureNamesThePicturesFolder(t *testing.T) {
+	var folders []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := r.ParseMultipartForm(1 << 20); err != nil {
+			t.Error(err)
+		}
+		_, named := r.MultipartForm.Value["folder"]
+		folders = append(folders, fmt.Sprintf("%v:%q", named, r.FormValue("folder")))
+		w.Write([]byte(`{"uri":"internal://media/x"}`))
+	}))
+	defer srv.Close()
+	o := NewOpenBSP(&Config{OpenBSPURL: srv.URL, BridgeToken: "t"})
+
+	if _, err := o.UploadPicture("549", "549.jpg", "image/jpeg", []byte("JPEG")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := o.UploadMedia("549", "", "image/jpeg", []byte("JPEG")); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{`true:"pictures"`, `false:""`}
+	if len(folders) != 2 || folders[0] != want[0] || folders[1] != want[1] {
+		t.Fatalf("folders = %q, want %q", folders, want)
 	}
 }

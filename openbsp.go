@@ -460,6 +460,18 @@ var quoteEscaper = strings.NewReplacer("\\", "\\\\", `"`, "\\\"")
 // the size cap. The part carries the medium's own type, so the receiver
 // names the bytes as what they are; a medium that says none goes as bytes.
 func (o *OpenBSP) UploadMedia(organizationAddress, name, mimeType string, data []byte) (string, error) {
+	return o.upload(organizationAddress, name, mimeType, data, "")
+}
+
+// UploadPicture stores a profile picture as UploadMedia stores a medium, in the
+// receiver's folder for pictures: a profile holds its picture, where a message
+// holds its media, and the receiver keeps each while its holder does.
+func (o *OpenBSP) UploadPicture(organizationAddress, name, mimeType string, data []byte) (string, error) {
+	return o.upload(organizationAddress, name, mimeType, data, "pictures")
+}
+
+// upload posts bytes to /media, in folder when one is named.
+func (o *OpenBSP) upload(organizationAddress, name, mimeType string, data []byte, folder string) (string, error) {
 	var body bytes.Buffer
 	form := multipart.NewWriter(&body)
 
@@ -489,6 +501,11 @@ func (o *OpenBSP) UploadMedia(organizationAddress, name, mimeType string, data [
 	}
 	if err := form.WriteField("organization_address", organizationAddress); err != nil {
 		return "", err
+	}
+	if folder != "" {
+		if err := form.WriteField("folder", folder); err != nil {
+			return "", err
+		}
 	}
 	if err := form.Close(); err != nil {
 		return "", err

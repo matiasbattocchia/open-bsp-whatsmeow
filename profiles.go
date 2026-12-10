@@ -341,7 +341,8 @@ const PICTURE_TIMEOUT = 30 * time.Second
 
 // pictureOf is a person's profile picture as the receiver keeps it: the one kept
 // already while WhatsApp names the same picture, else its thumbnail fetched and
-// stored through /media. Empty when they have none, or none this account may see.
+// stored through /media as a picture. Empty when they have none, or none this
+// account may see.
 func (m *Manager) pictureOf(ctx context.Context, session *Session, person queuedPerson, pictureID string) string {
 	if pictureID == "" {
 		return ""
@@ -362,7 +363,7 @@ func (m *Manager) pictureOf(ctx context.Context, session *Session, person queued
 	if len(data) == 0 {
 		return ""
 	}
-	uri, err := session.receiver.UploadMedia(session.Address, person.address+".jpg", mime, data)
+	uri, err := session.receiver.UploadPicture(session.Address, person.address+".jpg", mime, data)
 	if err != nil {
 		m.log.Warnf("Store picture of %s for %s failed: %v", person.address, session.Address, err)
 		return ""
