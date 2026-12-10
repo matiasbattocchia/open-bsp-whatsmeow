@@ -76,11 +76,19 @@ func TestLIDOnlyPeerKeepsItsServer(t *testing.T) {
 	}
 
 	// the client never connected: an answer here came from the store alone
-	if known, err := onWhatsApp(ctx, session, phone); err != nil || !known {
-		t.Errorf("a number with its LID on file: onWhatsApp = %v, %v; want true from the store", known, err)
+	if named, known, err := resolveChat(ctx, session, phone); err != nil || !known || named != phone {
+		t.Errorf("a number with its LID on file: resolveChat = %s, %v, %v; want itself, true, from the store", named, known, err)
 	}
-	if known, err := onWhatsApp(ctx, session, unmapped.ToNonAD()); err != nil || !known {
-		t.Errorf("a LID chat: onWhatsApp = %v, %v; want true", known, err)
+	if named, known, err := resolveChat(ctx, session, unmapped.ToNonAD()); err != nil || !known || named != unmapped.ToNonAD() {
+		t.Errorf("a LID chat: resolveChat = %s, %v, %v; want itself, true", named, known, err)
+	}
+
+	// a written number the session resolved before is answered from memory
+	written := types.NewJID("5588999341568", types.DefaultUserServer)
+	filed := types.NewJID("558899341568", types.DefaultUserServer)
+	session.spellings.Store(written.User, filed)
+	if named, known, err := resolveChat(ctx, session, written); err != nil || !known || named != filed {
+		t.Errorf("a number resolved before: resolveChat = %s, %v, %v; want %s, true", named, known, err, filed)
 	}
 }
 

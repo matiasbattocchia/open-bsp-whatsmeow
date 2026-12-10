@@ -235,7 +235,8 @@ func (s *Server) handleDispatch(rw http.ResponseWriter, r *http.Request) {
 
 	switch req.Type {
 	case "message":
-		known, err := onWhatsApp(r.Context(), session, chat)
+		written := chat
+		named, known, err := resolveChat(r.Context(), session, chat)
 		if err != nil {
 			http.Error(w, err.Error(), sendErrorStatus(err))
 			return
@@ -244,6 +245,7 @@ func (s *Server) handleDispatch(rw http.ResponseWriter, r *http.Request) {
 			http.Error(w, "+"+chat.User+" is not on WhatsApp", http.StatusUnprocessableEntity)
 			return
 		}
+		chat = named
 		message, status, err := buildOutgoingMessage(r, s.manager.store, session, chat, req)
 		if err != nil {
 			http.Error(w, err.Error(), status)
@@ -259,12 +261,24 @@ func (s *Server) handleDispatch(rw http.ResponseWriter, r *http.Request) {
 			s.manager.holdOnline(session, until)
 		}
 
-		writeJSON(w, map[string]any{
+		answer := map[string]any{
 			"external_id": externalID(session.Address, canonicalUser(session, chat, types.JID{}), session.Address, resp.ID),
 			"status":      "sent",
-		})
+		}
+		// The number WhatsApp files the user under, where the dispatch wrote
+		// another: what they say comes from it, and the consumer files it with
+		// the written one.
+		if chat.User != written.User {
+			answer["conversation_address"] = chat.User
+		}
+		writeJSON(w, answer)
 
 	case "status":
+		// A read or typing goes to the user as WhatsApp files them, as the
+		// message did.
+		if named, known, err := resolveChat(r.Context(), session, chat); err == nil && known {
+			chat = named
+		}
 		// Read receipt and/or typing indicator for an incoming message; the
 		// dispatcher forwards the row when either status key changed
 		// recently, mirroring whatsapp-dispatcher.
@@ -923,22 +937,49 @@ func dispatchChatJID(req dispatchRequest) (types.JID, error) {
 	return types.JID{}, fmt.Errorf("record has no conversation_address")
 }
 
-// onWhatsApp reports whether a direct chat by phone number has an account
-// behind it. A number WhatsApp has answered for has its LID on file; any other
-// is asked, and the answer files its LID, so each number is asked once.
-// Groups and LID chats are WhatsApp's own addresses and pass.
-func onWhatsApp(ctx context.Context, session *Session, chat types.JID) (bool, error) {
+// resolveChat answers the chat a direct dispatch by phone number reaches, as
+// WhatsApp files its user, and whether the number has an account behind it.
+// The two numbers differ where the dispatch wrote the number another way: a
+// Brazilian mobile with the 9 an older user goes without. A number WhatsApp has
+// answered for has its LID on file; any other is asked, the answer files the
+// LID under WhatsApp's number, and the session keeps that number beside the
+// written one, so each number is asked once. Groups and LID chats are
+// WhatsApp's own addresses and pass.
+func resolveChat(ctx context.Context, session *Session, chat types.JID) (types.JID, bool, error) {
 	if chat.Server != types.DefaultUserServer {
-		return true, nil
+		return chat, true, nil
+	}
+	if named, ok := session.spellings.Load(chat.User); ok {
+		return named.(types.JID), true, nil
 	}
 	if lid, err := session.Client.Store.LIDs.GetLIDForPN(ctx, chat); err == nil && !lid.IsEmpty() {
-		return true, nil
+		return chat, true, nil
 	}
 	found, err := session.Client.IsOnWhatsApp(ctx, []string{"+" + chat.User})
 	if err != nil {
-		return false, err
+		return chat, false, err
 	}
-	return len(found) > 0 && found[0].IsIn, nil
+	if len(found) == 0 || !found[0].IsIn {
+		return chat, false, nil
+	}
+	named := namedChat(chat, found[0])
+	if named.User != chat.User {
+		session.spellings.Store(chat.User, named)
+	}
+	return named, true, nil
+}
+
+// namedChat is the phone number WhatsApp's answer files a user under: the
+// answer's phone number, which a LID-addressed answer carries beside the LID,
+// else its JID when that is a phone number, else the number as asked.
+func namedChat(asked types.JID, found types.IsOnWhatsAppResponse) types.JID {
+	if pn := found.PhoneNumber; pn.Server == types.DefaultUserServer && pn.User != "" {
+		return pn.ToNonAD()
+	}
+	if jid := found.JID; jid.Server == types.DefaultUserServer && jid.User != "" {
+		return jid.ToNonAD()
+	}
+	return asked
 }
 
 func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {

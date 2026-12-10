@@ -82,8 +82,13 @@ services:
 ## HTTP API (server-to-server only, bearer `BRIDGE_TOKEN`)
 
 - `POST /dispatch` — called by `whatsapp-web-dispatcher`;
-  `{type: "message"|"status", record, media_url?}` → `{external_id, status}`.
-  4xx = permanent failure, 5xx = transient (retried by OpenBSP's cron).
+  `{type: "message"|"status", record, media_url?}` → `{external_id, status,
+  conversation_address?}`. 4xx = permanent failure, 5xx = transient (retried
+  by OpenBSP's cron). A message goes to the user as WhatsApp files them: a
+  number written another way (a Brazilian mobile with the 9 an older user goes
+  without) is asked once, and the answer's `conversation_address` names
+  WhatsApp's number, which everything the user sends later comes from. A read
+  or typing goes there too.
   `{type: "contact", record, contact: {name, remove}}` writes the address
   book: the record's `conversation_address` is the person, `name` what they
   are saved as (empty ⇒ the name the wire knows them by), `remove` takes the

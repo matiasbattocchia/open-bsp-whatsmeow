@@ -60,6 +60,12 @@ type Session struct {
 	namesMu    sync.Mutex
 	groupNames map[string]string
 
+	// The number WhatsApp files a user under, by the number a dispatch wrote,
+	// where the two differ (resolveChat): a Brazilian mobile with the 9 an
+	// older user goes without. Kept for the process lifetime, so each written
+	// number is asked once; a restart asks again.
+	spellings sync.Map // string → types.JID
+
 	// A group's addressing mode (phone-number or LID), learned from inbound
 	// traffic and from GetGroupInfo, and kept for the process lifetime: it
 	// decides which namespace an outbound mention must speak.

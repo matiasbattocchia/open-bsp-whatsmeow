@@ -10,6 +10,7 @@ import (
 
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/socket"
+	"go.mau.fi/whatsmeow/types"
 )
 
 // Only what clears on its own comes back 503 for the dispatch cron to retry; a
@@ -84,5 +85,30 @@ func TestResolveMediaURL(t *testing.T) {
 
 	if _, err := resolveMediaURL("://nonsense", "/m/x"); err == nil {
 		t.Fatal("a malformed base should be reported, not dialed")
+	}
+}
+
+// A number written with a 9 its user's WhatsApp ID goes without reaches them
+// under WhatsApp's number: the one a LID-addressed answer carries beside the
+// LID, or the answer's JID when that is a phone number. An answer that names
+// no phone number leaves the number as asked.
+func TestNamedChatIsTheNumberWhatsAppFilesTheUserUnder(t *testing.T) {
+	asked := types.NewJID("5588999341568", types.DefaultUserServer)
+	filed := types.NewJID("558899341568", types.DefaultUserServer)
+	lid := types.NewJID("123456789012345", types.HiddenUserServer)
+
+	for _, c := range []struct {
+		name  string
+		found types.IsOnWhatsAppResponse
+		want  types.JID
+	}{
+		{"LID answer with its phone number", types.IsOnWhatsAppResponse{JID: lid, PhoneNumber: filed, IsIn: true}, filed},
+		{"phone number answer", types.IsOnWhatsAppResponse{JID: filed, IsIn: true}, filed},
+		{"same number", types.IsOnWhatsAppResponse{JID: lid, PhoneNumber: asked, IsIn: true}, asked},
+		{"LID alone", types.IsOnWhatsAppResponse{JID: lid, IsIn: true}, asked},
+	} {
+		if got := namedChat(asked, c.found); got != c.want {
+			t.Errorf("%s: namedChat = %s, want %s", c.name, got, c.want)
+		}
 	}
 }
