@@ -180,7 +180,8 @@ Working end to end:
   returned `internal://` URI; on failure the message is preserved with an
   error status. Outbound: GET the signed `media_url` from the dispatcher →
   `Upload()` (encrypt+push to WhatsApp CDN) → per-kind protobuf, enforcing
-  WhatsApp's per-type size caps (oversize = permanent 422).
+  WhatsApp's per-type size caps (oversize = permanent 422). An audio whose
+  bytes are Ogg Opus goes out as a voice note, with its length.
 - Reactions, locations, and contact cards (vCard) in/out — same DataPart
   shapes as the Cloud API service
 - Polls and votes in — DataPart kind `poll` (`question`, `options`,

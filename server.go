@@ -816,6 +816,7 @@ func buildMediaMessage(r *http.Request, session *Session, chat types.JID, req di
 			FileSHA256:    upload.FileSHA256,
 			FileLength:    &upload.FileLength,
 		}
+		asVoiceNote(message.AudioMessage, data)
 	case "video":
 		message.VideoMessage = &waE2E.VideoMessage{
 			ContextInfo:   contextInfo,
