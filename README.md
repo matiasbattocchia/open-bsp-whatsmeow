@@ -61,6 +61,19 @@ OpenBSP edge functions reach it via the `WHATSAPP_WEB_URL` /
 `WHATSAPP_WEB_TOKEN` secrets. On hosted Supabase, point `DATABASE_URL` at
 Supavisor (transaction mode, port 6543).
 
+Each release carries a static binary per platform, `bridge-<os>-<arch>` for
+`linux` and `darwin` on `amd64` and `arm64`, with `SHA256SUMS` beside them. It
+needs nothing installed, and with `DATABASE_URL=file:…` its whole store is one
+file:
+
+```bash
+base=https://github.com/matiasbattocchia/open-bsp-whatsmeow/releases/latest/download
+curl -fL -O "$base/bridge-linux-amd64" -O "$base/SHA256SUMS"
+sha256sum --check --ignore-missing SHA256SUMS
+chmod +x bridge-linux-amd64
+DATABASE_URL=file:whatsmeow.db BRIDGE_TOKEN=change-me ./bridge-linux-amd64
+```
+
 Self-hosters can use docker-compose (no published image yet — build from
 source):
 
@@ -320,4 +333,8 @@ news of the silence.
 
 ```bash
 go build ./...   # or: docker build .
+./dist.sh        # a release's binaries and SHA256SUMS, in dist/
 ```
+
+A release is a tag: pushing `v<version>` runs the tests and publishes
+`dist.sh`'s files as the GitHub release of that tag.

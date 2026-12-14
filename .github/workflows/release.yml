@@ -1,0 +1,27 @@
+# A tag v* publishes the GitHub release of that tag: the binaries dist.sh builds, and their
+# SHA256SUMS. A push to a branch publishes nothing.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      # the newest 1.26 patch, as the Dockerfile's golang:1.26 builds: go.mod's 1.26.0 is
+      # the floor the code needs, not the toolchain a release ships
+      - uses: actions/setup-go@v7
+        with:
+          go-version: "1.26"
+          check-latest: true
+      - run: go vet ./... && go test ./...
+      - run: ./dist.sh
+      - run: gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}
