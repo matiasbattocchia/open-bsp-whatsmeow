@@ -33,12 +33,18 @@ func askHistory(days uint32) {
 }
 
 func main() {
-	log := waLog.Stdout("bridge", envOr("LOG_LEVEL", "INFO"), true)
+	log := waLog.Stdout("bridge", envOr("LOG_LEVEL", "INFO"), colored())
 
 	cfg, err := ConfigFromEnv()
 	if err != nil {
 		log.Errorf("Config: %v", err)
 		os.Exit(1)
+	}
+	if cfg.ExitWithStdin {
+		go exitWithStdin(os.Stdin, func() {
+			log.Infof("Stdin closed: the parent is gone, and so is the bridge")
+			os.Exit(0)
+		})
 	}
 	askHistory(cfg.HistoryDays)
 

@@ -28,8 +28,12 @@ type Config struct {
 	// its posts to whatsapp-web-webhook / whatsapp-web-management with it,
 	// and requires it on calls to its own HTTP endpoints.
 	BridgeToken string
-	// HTTP listen address for dispatcher/management calls.
+	// HTTP listen address for dispatcher/management calls: host:port, or
+	// unix:<path> for a socket the bridge's own user alone may open.
 	ListenAddr string
+	// EXIT_WITH_STDIN set: the bridge exits when its stdin closes, so a
+	// parent holding the other end takes the bridge with it when it goes.
+	ExitWithStdin bool
 	// How many days of history a pairing asks the phone for (HISTORY_DAYS).
 	// The request rides the pairing, so a number already paired keeps what
 	// it got.
@@ -46,6 +50,8 @@ func ConfigFromEnv() (*Config, error) {
 		OpenBSPURL:  os.Getenv("OPENBSP_URL"),
 		BridgeToken: os.Getenv("BRIDGE_TOKEN"),
 		ListenAddr:  os.Getenv("LISTEN_ADDR"),
+
+		ExitWithStdin: os.Getenv("EXIT_WITH_STDIN") != "",
 	}
 
 	if cfg.DatabaseURL == "" {

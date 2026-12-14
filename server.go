@@ -62,8 +62,12 @@ func (s *Server) routes() *http.ServeMux {
 }
 
 func (s *Server) ListenAndServe() error {
+	ln, err := listen(s.cfg.ListenAddr)
+	if err != nil {
+		return err
+	}
 	s.log.Infof("Listening on %s", s.cfg.ListenAddr)
-	return http.ListenAndServe(s.cfg.ListenAddr, s.routes())
+	return http.Serve(ln, s.routes())
 }
 
 func (s *Server) auth(next http.HandlerFunc) http.HandlerFunc {
