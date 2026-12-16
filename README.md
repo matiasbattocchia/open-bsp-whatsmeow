@@ -404,3 +404,9 @@ go build ./...   # or: docker build .
 A release is a tag: pushing `v<version>` runs the tests and publishes
 `dist.sh`'s files as the GitHub release of that tag, then pushes the
 Dockerfile's image of that tag to GHCR.
+
+## Credits
+
+**Supported by Turtle.** open-bsp-whatsmeow is developed with the support of
+[Turtle](https://turtle.xyz), which builds the WhatsApp sensor of its Sonar
+product on it.
