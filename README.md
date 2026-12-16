@@ -156,6 +156,14 @@ services:
   group's own line about it. WhatsApp's own refusals pass through as 4xx:
   403 when the account is no admin of the group, 404 for a group it is not
   in, 406 for a subject it will not take.
+  - `GET /groups/{address}` — `{groups: [{address, name?, members?, admin?,
+    community?}]}`, every group the account is in, by name, as WhatsApp holds
+    them now: what a consumer offers to choose among. `members`, `admin` and
+    `community` are what the group's messages carry as
+    `conversation_members`, `conversation_admin` and
+    `conversation_community`. A community itself is no chat and is left out;
+    its announcements group is listed. Direct chats are not: the bridge keeps
+    no list of them.
   - `POST /groups/{address}` — `{name, members}` makes a group and answers
     it: `{address, name, members: [{address, name?, admin?}], not_added?}`.
     The group exists even when a seat could not be filled; `not_added`

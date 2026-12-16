@@ -462,7 +462,7 @@ func TestReadAllGroups(t *testing.T) {
 		return &types.GroupInfo{JID: jid, GroupName: types.GroupName{Name: "Obra"}}, nil
 	}
 	session := &Session{Address: "5491100000009"}
-	if err := readAllGroups(session, list, reader); err != nil {
+	if _, err := readAllGroups(session, list, reader); err != nil {
 		t.Fatal(err)
 	}
 	if facts, ok := session.cachedGroup(ventas.String()); !ok || facts.members != 2 || !facts.admin ||
@@ -474,5 +474,58 @@ func TestReadAllGroups(t *testing.T) {
 	}
 	if len(read) != 1 || read[0] != community {
 		t.Errorf("only the unnamed community is read on its own: %v", read)
+	}
+}
+
+// The account's groups are listed by name, each with what its lines say of it;
+// a community itself is no chat, and its announcements group carries its name.
+func TestListGroups(t *testing.T) {
+	ventas := types.NewJID("120363001234567890", types.GroupServer)
+	asado := types.NewJID("120363001234567891", types.GroupServer)
+	avisos := types.NewJID("120363001234567892", types.GroupServer)
+	community := types.NewJID("120363000000000001", types.GroupServer)
+	inCommunity := types.GroupLinkedParent{LinkedParentJID: community}
+	list := func(context.Context) ([]*types.GroupInfo, error) {
+		return []*types.GroupInfo{
+			{
+				JID: ventas, GroupName: types.GroupName{Name: "Ventas"}, GroupLinkedParent: inCommunity,
+				Participants: []types.GroupParticipant{
+					{JID: types.NewJID("5491100000009", types.DefaultUserServer), IsSuperAdmin: true},
+					{JID: types.NewJID("5491100000001", types.DefaultUserServer)},
+				},
+			},
+			{JID: community, GroupName: types.GroupName{Name: "Obra"}, GroupParent: types.GroupParent{IsParent: true}},
+			{JID: avisos, GroupName: types.GroupName{Name: "Obra"}, GroupLinkedParent: inCommunity,
+				GroupIsDefaultSub: types.GroupIsDefaultSub{IsDefaultSubGroup: true}, ParticipantCount: 120},
+			{JID: asado, GroupName: types.GroupName{Name: "asado"}, ParticipantCount: 40},
+			nil,
+		}, nil
+	}
+	reader := func(context.Context, types.JID) (*types.GroupInfo, error) {
+		t.Error("a community the list names is not read on its own")
+		return nil, errors.New("unexpected")
+	}
+	session := &Session{Address: "5491100000009"}
+	groups, err := listGroups(session, list, reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []groupListing{
+		{Address: asado.String(), Name: "asado", Members: 40},
+		{Address: avisos.String(), Name: "Obra", Members: 120, Community: "Obra"},
+		{Address: ventas.String(), Name: "Ventas", Members: 2, Admin: true, Community: "Obra"},
+	}
+	if len(groups) != len(want) {
+		t.Fatalf("groups = %+v, want %+v", groups, want)
+	}
+	for i := range want {
+		if groups[i] != want[i] {
+			t.Errorf("group %d = %+v, want %+v", i, groups[i], want[i])
+		}
+	}
+	if _, err := listGroups(session, func(context.Context) ([]*types.GroupInfo, error) {
+		return nil, errors.New("timed out")
+	}, reader); err == nil {
+		t.Error("a list WhatsApp did not answer is an error")
 	}
 }

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"sort"
 	"strings"
 	"time"
 
@@ -144,14 +145,15 @@ func groupOf(session *Session, jid types.JID) (groupFacts, bool) {
 }
 
 // readAllGroups reads every group the account is in at once, for the history
-// import: one query, where a group at a time would be hundreds. A community
-// the list does not name is read on its own.
-func readAllGroups(session *Session, list func(context.Context) ([]*types.GroupInfo, error), read groupReader) error {
+// import and the list of them: one query, where a group at a time would be
+// hundreds. A community the list does not name is read on its own. It answers
+// what it read.
+func readAllGroups(session *Session, list func(context.Context) ([]*types.GroupInfo, error), read groupReader) ([]*types.GroupInfo, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 6*GROUP_READ)
 	defer cancel()
 	infos, err := list(ctx)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	own := ownUsers(session)
 	parents := map[string]bool{}
@@ -173,7 +175,49 @@ func readAllGroups(session *Session, list func(context.Context) ([]*types.GroupI
 			}
 		}
 	}
-	return nil
+	return infos, nil
+}
+
+// groupListing is a group as the list of the account's groups names it: what
+// every line of the group says of it, beside its address and subject.
+type groupListing struct {
+	Address   string `json:"address"`
+	Name      string `json:"name,omitempty"`
+	Members   int    `json:"members,omitempty"`
+	Admin     bool   `json:"admin,omitempty"`
+	Community string `json:"community,omitempty"`
+}
+
+// listGroups lists the groups the account is in, by name. A community itself is
+// left out: it is no chat, and what it announces arrives in a group of its own,
+// which is listed with the community's name.
+func listGroups(session *Session, list func(context.Context) ([]*types.GroupInfo, error), read groupReader) ([]groupListing, error) {
+	infos, err := readAllGroups(session, list, read)
+	if err != nil {
+		return nil, err
+	}
+	own := ownUsers(session)
+	groups := make([]groupListing, 0, len(infos))
+	for _, info := range infos {
+		if info == nil || info.IsParent {
+			continue
+		}
+		facts := factsOf(info, own...)
+		groups = append(groups, groupListing{
+			Address:   info.JID.ToNonAD().String(),
+			Name:      info.Name,
+			Members:   facts.members,
+			Admin:     facts.admin,
+			Community: session.groupName(facts.parent),
+		})
+	}
+	sort.SliceStable(groups, func(i, j int) bool {
+		if a, b := foldName(groups[i].Name), foldName(groups[j].Name); a != b {
+			return a < b
+		}
+		return groups[i].Address < groups[j].Address
+	})
+	return groups, nil
 }
 
 // readGroups is readAllGroups over the session's own connection, once a
@@ -183,7 +227,7 @@ func (m *Manager) readGroups(session *Session) {
 		return
 	}
 	session.groupsRead.Do(func() {
-		err := readAllGroups(session, session.Client.GetJoinedGroups, session.Client.GetGroupInfo)
+		_, err := readAllGroups(session, session.Client.GetJoinedGroups, session.Client.GetGroupInfo)
 		if err != nil {
 			m.log.Warnf("Reading the groups of %s failed: %v — the history import goes without their facts",
 				session.Address, err)
@@ -537,6 +581,22 @@ func (s *Server) handleCreateGroup(w http.ResponseWriter, r *http.Request) {
 		out["not_added"] = failed
 	}
 	writeJSON(w, out)
+}
+
+// handleGroups lists the groups the account is in, as WhatsApp holds them now:
+// what a consumer offers to choose among when it asks which of the account's
+// chats to read. Direct chats are not listed; the bridge keeps no list of them.
+func (s *Server) handleGroups(w http.ResponseWriter, r *http.Request) {
+	session := s.groupSession(w, r)
+	if session == nil {
+		return
+	}
+	groups, err := listGroups(session, session.Client.GetJoinedGroups, session.Client.GetGroupInfo)
+	if err != nil {
+		http.Error(w, "joined groups: "+groupErrorText(err), groupErrorStatus(err))
+		return
+	}
+	writeJSON(w, map[string]any{"groups": groups})
 }
 
 // handleGroup reads a group as WhatsApp holds it: subject and roster.

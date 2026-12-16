@@ -58,6 +58,7 @@ func (s *Server) routes() *http.ServeMux {
 	mux.HandleFunc("GET /sessions/{address}/media/{id}", s.auth(s.handleMedium))
 	mux.HandleFunc("GET /contacts/{address}", s.auth(s.handleContacts))
 	mux.HandleFunc("GET /profiles/{address}/{peer}", s.auth(s.handleProfile))
+	mux.HandleFunc("GET /groups/{address}", s.auth(s.handleGroups))
 	mux.HandleFunc("POST /groups/{address}", s.auth(s.handleCreateGroup))
 	mux.HandleFunc("GET /groups/{address}/{group}", s.auth(s.handleGroup))
 	mux.HandleFunc("PATCH /groups/{address}/{group}", s.auth(s.handleRenameGroup))
