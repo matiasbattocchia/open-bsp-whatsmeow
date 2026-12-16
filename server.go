@@ -1,11 +1,13 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net"
 	"net/http"
 	"net/url"
@@ -42,7 +44,9 @@ func NewServer(cfg *Config, manager *Manager, log waLog.Logger) *Server {
 // routes is the whole HTTP surface. The address book and the groups sit at
 // roots of their own because a pattern under /sessions/{address}/ overlaps
 // /sessions/pending/{id} on the path "/sessions/pending/<leaf>", and the mux
-// refuses to register two patterns neither of which is the more specific.
+// refuses to register two patterns neither of which is the more specific. The
+// stream's two routes stay under the session all the same: the read is a POST,
+// which no GET overlaps, and a medium is a segment deeper than any pairing.
 func (s *Server) routes() *http.ServeMux {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /dispatch", s.auth(s.handleDispatch))
@@ -50,6 +54,8 @@ func (s *Server) routes() *http.ServeMux {
 	mux.HandleFunc("GET /sessions/pending/{id}", s.auth(s.handlePendingState))
 	mux.HandleFunc("GET /sessions/{address}", s.auth(s.handleSessionStatus))
 	mux.HandleFunc("DELETE /sessions/{address}", s.auth(s.handleLogout))
+	mux.HandleFunc("POST /sessions/{address}/pull", s.auth(s.handlePull))
+	mux.HandleFunc("GET /sessions/{address}/media/{id}", s.auth(s.handleMedium))
 	mux.HandleFunc("GET /contacts/{address}", s.auth(s.handleContacts))
 	mux.HandleFunc("GET /profiles/{address}/{peer}", s.auth(s.handleProfile))
 	mux.HandleFunc("POST /groups/{address}", s.auth(s.handleCreateGroup))
@@ -691,7 +697,8 @@ var kindToMediaType = map[string]whatsmeow.MediaType{
 // resolveMediaURL makes a media_url absolute. An absolute one is taken as it
 // stands (open-bsp-api sends signed storage links); a relative one is resolved
 // against the session's receiver, which is where this bridge already posts its
-// webhooks — so a consumer serving its own media states its address once.
+// webhooks — so a consumer serving its own media states its address once. A
+// session that pulls has no receiver, and its consumer sends absolute links.
 func resolveMediaURL(base, media string) (string, error) {
 	ref, err := url.Parse(media)
 	if err != nil {
@@ -699,6 +706,9 @@ func resolveMediaURL(base, media string) (string, error) {
 	}
 	if ref.IsAbs() {
 		return media, nil
+	}
+	if base == "" {
+		return "", fmt.Errorf("media_url %s is relative, and a session that pulls has no receiver to resolve it against", media)
 	}
 	b, err := url.Parse(base)
 	if err != nil {
@@ -1001,6 +1011,10 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		// tenant names it here; one receiver for the whole bridge is
 		// OPENBSP_URL, the fallback.
 		WebhookURL string `json:"webhook_url"`
+		// Optional: "pull" keeps the session's traffic in the bridge for a
+		// consumer that accepts no connections to read (Stream); it names no
+		// webhook_url. Absent, or "push", the traffic is posted.
+		Delivery string `json:"delivery"`
 		// Optional: the history the pairing asks the phone for, from this
 		// moment on (RFC 3339): what the consumer holds of the number ends
 		// there. Absent, a full sync of HISTORY_DAYS.
@@ -1029,8 +1043,20 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "organization_id is required", http.StatusBadRequest)
 		return
 	}
-	if req.WebhookURL == "" && s.cfg.OpenBSPURL == "" {
-		http.Error(w, "webhook_url is required — this bridge has no OPENBSP_URL to fall back to", http.StatusBadRequest)
+	switch req.Delivery {
+	case "", deliveryPush:
+		req.Delivery = deliveryPush
+		if req.WebhookURL == "" && s.cfg.OpenBSPURL == "" {
+			http.Error(w, "webhook_url is required — this bridge has no OPENBSP_URL to fall back to", http.StatusBadRequest)
+			return
+		}
+	case deliveryPull:
+		if req.WebhookURL != "" {
+			http.Error(w, "a session that pulls names no webhook_url: nobody is posted to", http.StatusBadRequest)
+			return
+		}
+	default:
+		http.Error(w, `delivery must be "push" or "pull"`, http.StatusBadRequest)
 		return
 	}
 	if req.WebhookURL != "" {
@@ -1041,7 +1067,7 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 	}
 
 	result, err := s.manager.CreateSession(
-		r.Context(), req.OrganizationID, req.PhoneNumber, req.AgentID, req.WebhookURL, history,
+		r.Context(), req.OrganizationID, req.PhoneNumber, req.AgentID, req.WebhookURL, req.Delivery, history,
 	)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -1061,6 +1087,106 @@ func (s *Server) handlePendingState(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, state)
+}
+
+// pullRequest is a read of a session's stream. After is the cursor the last read
+// answered, which acknowledges everything through it; empty, nothing, and the
+// read starts at the oldest item still owed. Wait is how many seconds to wait
+// for an item when none is owed: absent, STREAM_WAIT, which is also the most; 0
+// answers at once. Limit is how many items to answer at most.
+type pullRequest struct {
+	After string   `json:"after"`
+	Wait  *float64 `json:"wait"`
+	Limit int      `json:"limit"`
+}
+
+// pullAnswer is what a read answers: the items, oldest first, and the cursor
+// to send as the next read's after — the last item's, or after itself when
+// there was none.
+type pullAnswer struct {
+	Items  []StreamItem `json:"items"`
+	Cursor string       `json:"cursor"`
+}
+
+// handlePull is a pull session's consumer reading its stream: it acknowledges
+// what the consumer got through, which leaves the bridge, and answers what
+// follows. A session the bridge no longer holds is still read for what it owes
+// (its logout's word, the batches before it); one that owes nothing is a 404,
+// the end of that stream. A push session has no stream to read.
+func (s *Server) handlePull(w http.ResponseWriter, r *http.Request) {
+	address := r.PathValue("address")
+	var req pullRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	after, err := streamCursor(req.After)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	limit := req.Limit
+	if limit <= 0 {
+		limit = STREAM_LIMIT
+	}
+	limit = min(limit, STREAM_LIMIT_MAX)
+	wait := STREAM_WAIT
+	if req.Wait != nil {
+		wait = min(max(time.Duration(*req.Wait*float64(time.Second)), 0), STREAM_WAIT)
+	}
+
+	stream := s.manager.stream
+	if session := s.manager.Get(address); session != nil {
+		if _, pulls := session.receiver.(*Stream); !pulls {
+			http.Error(w, "session "+address+" delivers by push: its traffic is posted, not kept", http.StatusConflict)
+			return
+		}
+	} else {
+		holds, err := stream.Holds(r.Context(), address)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		if !holds {
+			http.Error(w, "unknown session "+address, http.StatusNotFound)
+			return
+		}
+		// Nothing lands in a stream whose session is gone: there is nothing to wait for.
+		wait = 0
+	}
+
+	items, err := stream.Read(r.Context(), address, after, limit, wait)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	answer := pullAnswer{Items: items, Cursor: req.After}
+	if len(items) > 0 {
+		answer.Cursor = items[len(items)-1].Cursor
+	} else {
+		answer.Items = []StreamItem{}
+	}
+	writeJSON(w, answer)
+}
+
+// handleMedium answers a medium a pull session's item names, by the uri its file
+// part (or a profile's picture) carries. It is there until that item is
+// acknowledged; after, a 404.
+func (s *Server) handleMedium(w http.ResponseWriter, r *http.Request) {
+	medium, err := s.manager.stream.Medium(r.Context(), r.PathValue("address"), r.PathValue("id"))
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	if medium == nil {
+		http.Error(w, "no such medium: its item was read, or dropped past its window", http.StatusNotFound)
+		return
+	}
+	w.Header().Set("Content-Type", medium.MimeType)
+	if medium.Name != "" {
+		w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": medium.Name}))
+	}
+	http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(medium.Data))
 }
 
 func (s *Server) handleSessionStatus(w http.ResponseWriter, r *http.Request) {

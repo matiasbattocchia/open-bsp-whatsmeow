@@ -98,11 +98,16 @@ func (o *Outbox) Start(ctx context.Context) error {
 
 // Deliver queues batch for session's receiver and returns once it is durable. A store
 // that refuses the write gets the batch posted right here instead — on the event loop,
-// with no retry, but still sent.
+// with no retry, but still sent. A pull session's batch goes to its stream: its
+// consumer reads it there, and nobody is posted to.
 func (o *Outbox) Deliver(session *Session, batch WebhookBatch) error {
 	payload, err := json.Marshal(batch)
 	if err != nil {
 		return err
+	}
+
+	if stream, ok := session.receiver.(*Stream); ok {
+		return stream.Append(session.Address, itemBatch, payload)
 	}
 
 	if _, err := o.db.Exec(`
@@ -111,7 +116,7 @@ func (o *Outbox) Deliver(session *Session, batch WebhookBatch) error {
 		session.Address, session.WebhookURL, string(payload), time.Now().UnixMilli(),
 	); err != nil {
 		o.log.Errorf("Queue batch for %s failed, posting it now: %v", session.Address, err)
-		return session.receiver.postJSON(webhookPath, payload)
+		return o.openbsp.at(session.WebhookURL).postJSON(webhookPath, payload)
 	}
 
 	o.wake(session.Address)

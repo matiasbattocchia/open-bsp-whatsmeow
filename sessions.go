@@ -36,9 +36,13 @@ type Session struct {
 	// empty is the bridge-wide OPENBSP_URL. Kept verbatim for the mapping —
 	// `receiver` is the client it resolves to.
 	WebhookURL string
+	// How its traffic travels, push or pull (SessionMapping.Delivery); kept
+	// verbatim for the mapping, as WebhookURL is.
+	Delivery string
 	// Where this session's traffic goes: every post about it — batches,
-	// media, lifecycle — rides this client and no other.
-	receiver *OpenBSP
+	// media, lifecycle — rides this receiver and no other. The stream, for a
+	// session that pulls.
+	receiver Receiver
 	// Set while the session is pairing; used to surface QR rotation and
 	// completion to the polling endpoint.
 	Pending *PendingSession
@@ -211,6 +215,7 @@ type Manager struct {
 	store   *Store
 	openbsp *OpenBSP
 	outbox  *Outbox
+	stream  *Stream
 	log     waLog.Logger
 
 	mu       sync.RWMutex
@@ -229,6 +234,7 @@ func NewManager(st *Store, openbsp *OpenBSP, log waLog.Logger) *Manager {
 		store:    st,
 		openbsp:  openbsp,
 		outbox:   NewOutbox(st.DB, openbsp, log.Sub("outbox")),
+		stream:   NewStream(st.DB, log.Sub("stream")),
 		log:      log,
 		sessions: make(map[string]*Session),
 		pending:  make(map[string]*PendingSession),
@@ -243,10 +249,13 @@ func randomID() string {
 
 // Start resumes the outbox, then connects every device already present in the
 // session store — what an earlier process still owes goes out before anything new.
+// The streams need no resuming: their consumers read them, and a restart only
+// drops what is past its window.
 func (m *Manager) Start(ctx context.Context) error {
 	if err := m.outbox.Start(ctx); err != nil {
 		return fmt.Errorf("resume outbox: %w", err)
 	}
+	m.stream.Start()
 
 	devices, err := m.store.Container.GetAllDevices(ctx)
 	if err != nil {
@@ -266,7 +275,7 @@ func (m *Manager) Start(ctx context.Context) error {
 			m.log.Warnf("Device %s has no OpenBSP mapping; skipping", device.ID)
 			continue
 		}
-		if mapping.WebhookURL == "" && m.openbsp.Base() == "" {
+		if mapping.Delivery != deliveryPull && mapping.WebhookURL == "" && m.openbsp.Base() == "" {
 			m.log.Warnf("Device %s names no receiver and OPENBSP_URL is unset; skipping", device.ID)
 			continue
 		}
@@ -443,7 +452,8 @@ func (m *Manager) register(device *store.Device, mapping *SessionMapping) *Sessi
 		Address:        mapping.Address,
 		AgentID:        mapping.AgentID,
 		WebhookURL:     mapping.WebhookURL,
-		receiver:       m.openbsp.at(mapping.WebhookURL),
+		Delivery:       mapping.Delivery,
+		receiver:       m.receiverFor(mapping.Delivery, mapping.WebhookURL),
 	}
 	client.AddEventHandler(func(evt any) { m.handleEvent(session, evt) })
 
@@ -452,6 +462,15 @@ func (m *Manager) register(device *store.Device, mapping *SessionMapping) *Sessi
 	m.mu.Unlock()
 
 	return session
+}
+
+// receiverFor is where a session's traffic goes: the stream when its consumer
+// pulls, else the base its pairing named, or OPENBSP_URL.
+func (m *Manager) receiverFor(delivery, webhookURL string) Receiver {
+	if delivery == deliveryPull {
+		return m.stream
+	}
+	return m.openbsp.at(webhookURL)
 }
 
 func (m *Manager) Get(address string) *Session {
@@ -515,10 +534,11 @@ func (p *PendingSession) state() *PairingState {
 // completes asynchronously: on PairSuccess the event handler saves the
 // mapping, notifies whatsapp-web-management, and flips the pending status.
 // webhookURL is where the paired session will deliver; empty means the
-// bridge-wide OPENBSP_URL, and the caller has checked that one of the two exists.
+// bridge-wide OPENBSP_URL, and the caller has checked that one of the two exists
+// unless delivery is pull, which keeps the traffic for its consumer to read.
 // history is what the pairing asks the phone for, which it hears only now.
 func (m *Manager) CreateSession(
-	ctx context.Context, organizationID, phoneNumber, agentID, webhookURL string,
+	ctx context.Context, organizationID, phoneNumber, agentID, webhookURL, delivery string,
 	history HistoryAsk,
 ) (*PairingState, error) {
 	device := m.store.Container.NewDevice()
@@ -527,7 +547,8 @@ func (m *Manager) CreateSession(
 		OrganizationID: organizationID,
 		AgentID:        agentID,
 		WebhookURL:     webhookURL,
-		receiver:       m.openbsp.at(webhookURL),
+		Delivery:       delivery,
+		receiver:       m.receiverFor(delivery, webhookURL),
 		history:        history,
 	}
 	session.Client.GetClientPayload = pairingPayload(device, history)
@@ -693,6 +714,7 @@ func (m *Manager) completePairing(session *Session, ownJID types.JID) {
 		Address:        session.Address,
 		AgentID:        session.AgentID,
 		WebhookURL:     session.WebhookURL,
+		Delivery:       session.Delivery,
 	}); err != nil {
 		m.log.Errorf("Save mapping for %s failed: %v", ownJID, err)
 	}
@@ -767,7 +789,8 @@ func (m *Manager) Logout(ctx context.Context, address string) error {
 // gone: the live entry, so a dispatch for the address is answered "unknown" —
 // which it now is — rather than "not connected"; the mapping row, so boot stops
 // looking for a device that no longer exists; and the account's rows in the
-// bridge's tables (Store.ForgetAccount). Its outbox rows are still delivered.
+// bridge's tables (Store.ForgetAccount). Its outbox rows are still delivered,
+// and its stream is still read.
 func (m *Manager) forget(ctx context.Context, session *Session) error {
 	m.mu.Lock()
 	delete(m.sessions, session.Address)

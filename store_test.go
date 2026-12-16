@@ -60,7 +60,7 @@ func TestSQLiteStoreRoundTrip(t *testing.T) {
 
 	m := SessionMapping{
 		DeviceJID: "5491100000000.0:1@s.whatsapp.net", OrganizationID: "org", Address: "5491100000000",
-		WebhookURL: "http://localhost:8794",
+		WebhookURL: "http://localhost:8794", Delivery: deliveryPull,
 	}
 	if err := st.SaveMapping(ctx, m); err != nil {
 		t.Fatalf("SaveMapping: %v", err)

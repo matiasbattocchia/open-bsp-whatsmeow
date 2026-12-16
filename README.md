@@ -44,8 +44,8 @@ open-bsp-whatsmeow ─►  whatsapp-web-webhook     (inbound messages)   │
 | Env             | Required | Description                                             |
 | --------------- | -------- | ------------------------------------------------------- |
 | `DATABASE_URL`  | yes      | Database DSN; the engine follows the scheme. `postgres://…` — `search_path=whatsmeow` and `default_query_exec_mode=simple_protocol` appended if absent (the latter is required behind transaction-mode poolers like Supavisor 6543). `file:…` / `sqlite:…` — embedded SQLite, no server to run; `foreign_keys`, `journal_mode=WAL` and `busy_timeout` pragmas appended if absent. Put the file on a persistent volume: it holds the session |
-| `OPENBSP_URL`   | no       | Where a session delivers when its pairing named no `webhook_url`, e.g. `http://kong:8000/functions/v1`. Unset ⇒ every `POST /sessions` must name one |
-| `BRIDGE_TOKEN`  | yes      | Shared bearer token (must match `WHATSAPP_WEB_TOKEN` in OpenBSP) |
+| `OPENBSP_URL`   | no       | Where a session delivers when its pairing named no `webhook_url`, e.g. `http://kong:8000/functions/v1`. Unset ⇒ every push pairing must name one; a pull pairing names none |
+| `BRIDGE_TOKEN`  | yes      | Shared bearer token (must match `WHATSAPP_WEB_TOKEN` in OpenBSP), both ways: the bridge posts with it, and every call to the bridge, a pull consumer's reads included, carries it |
 | `LISTEN_ADDR`   | no       | Default `:$PORT` (PaaS convention) or `127.0.0.1:8081`. `unix:<path>` listens on a Unix socket that only the bridge's own user may open; a live bridge already on the path is refused |
 | `EXIT_WITH_STDIN` | no     | Set: the bridge exits when its stdin closes, so a parent that holds the other end takes it along when it goes, however it goes |
 | `LOG_LEVEL`     | no       | Default `INFO`. Levels are colored on a terminal unless `NO_COLOR` is set |
@@ -111,11 +111,14 @@ services:
   itself stays WhatsApp's: what the consumer sees of it is `sender_saved` on
   every later message from that person.
 - `POST /sessions` — `{organization_id, phone_number?, agent_id?, webhook_url?,
-  history_since?, no_history?}` →
+  delivery?, history_since?, no_history?}` →
   `{session_id, status: "pending", qr_code?}` or `{..., pairing_code?}`.
   `webhook_url` is where THIS session's traffic (webhook batches, media
   uploads, session events, relative `media_url` fetches) goes, kept with its
   mapping; absent ⇒ `OPENBSP_URL`. One bridge can serve many consumers.
+  `delivery: "pull"` posts nothing: the traffic waits in the bridge for its
+  consumer to read (below), and the pairing names no `webhook_url`. Absent or
+  `"push"`, it is posted. The choice is kept with the mapping.
   `history_since` (RFC 3339) asks the phone for the history from then on, the
   whole days back to it, and no message older is posted: a consumer that
   already holds the number up to some moment asks for what it is missing.
@@ -127,6 +130,8 @@ services:
   rotate ~20s): `{session_id, status: pending|paired|error, qr_code?,
   pairing_code?, address?, error?}`.
 - `GET /sessions/{address}` — `{address, connected, logged_in}`.
+- `POST /sessions/{address}/pull`, `GET /sessions/{address}/media/{id}` — a
+  pull session's stream and its media: [Pull delivery](#pull-delivery).
 - `GET /contacts/{address}?q=…` — the address book's read side:
   `{contacts: [{address, extra: {name}}]}`, the entries matching `q`. A name
   matches case-insensitively on a substring and digits match the address, so
@@ -142,8 +147,8 @@ services:
 - `DELETE /sessions/{address}` — logout + delete device; 404 for a session
   the bridge does not hold (WhatsApp logged it out already, or it never paired).
   A logout, asked for or WhatsApp's, drops what the bridge keeps for the
-  account (polls, choices, votes, profiles read) but the batches it still
-  owes the receiver.
+  account (polls, choices, votes, profiles read) but what it still owes the
+  consumer: the outbox's batches, a pull session's stream.
 - The groups, on the session `{address}`; `{group}` is the group's JID, the
   `conversation_address` its messages carry. Members are canonical phone
   digits both ways. Each call answers when WhatsApp has; the group stays
@@ -164,6 +169,52 @@ services:
     seat the server would not fill fails the call (422) naming each.
   - `DELETE /groups/{address}/{group}/members` — `{members}` takes them
     out; somebody not in the group is a 404 before anything is sent.
+
+## Pull delivery
+
+A consumer that accepts no connections (a pod in a cluster, an agent in a
+sandbox) pairs with `delivery: "pull"` and reads its session instead of being
+posted to. Everything a push session posts is kept for it, in the bridge's
+database beside the outbox: one stream per session, in the order it happened —
+webhook batches, the media they name, profile pictures, session events.
+
+- `POST /sessions/{address}/pull` — `{after?, wait?, limit?}` →
+  `{items: [{cursor, type, body}], cursor}`.
+  - `after` is the `cursor` the last read answered: everything through it is
+    acknowledged and leaves the bridge, its media too. Absent or `""`,
+    nothing is, and the read starts at the oldest item still owed. A cursor is
+    opaque: send back what was answered.
+  - Items come oldest first, at most `limit` (default 20, at most 100).
+    `type: "batch"`'s `body` is what `POST /whatsapp-web-webhook` carries;
+    `type: "event"`'s is what `POST /whatsapp-web-management/sessions/events`
+    carries. An item's `cursor` acknowledges through it; the answer's `cursor`
+    is the last item's, or `after` when none came, and is the next `after`.
+  - With nothing owed the read waits up to `wait` seconds (absent ⇒ 30, the
+    most; `0` answers at once), and answers as soon as an item lands.
+  - At least once: an item leaves only when a later read's `after` passes it,
+    so a consumer that dies before keeping its cursor reads the item again, and
+    a bridge restart loses nothing.
+  - Session events ride among the batches, so `logged_out` comes after the
+    last batch before it. A session the bridge no longer holds is read until
+    it owes nothing, then answers 404, as an address it never held does. A push
+    session's address answers 409.
+- A file part's `uri`, and a profile's `picture`, is `media/<id>`: a URL
+  relative to the one the consumer pulls from, which resolves to
+  `GET /sessions/{address}/media/<id>`, read with the same bearer. The bytes
+  are there until the item naming them is acknowledged; then 404. A medium
+  over 50 MB is a `media_placeholder` with the reason. A picture goes with the
+  profile that carries it, so a pull session's profile carries its picture
+  every time, where a push session's reuses what the receiver kept.
+- An item unread for 12 hours is dropped and logged, as a push session's
+  undelivered batch is.
+- Pairing, `/dispatch` and the rest are the same for either delivery; a pull
+  session's `media_url` must be absolute, having no receiver to resolve a
+  relative one against.
+
+Nothing in the reading assumes the bridge behind it: a consumer resolves `uri`
+against the URL it pulled from (an absolute one stands as it is) and holds
+cursors as opaque strings, so another server can answer the same reads from
+its own store.
 
 ## Status / TODO (v0)
 

@@ -22,6 +22,15 @@ what a consumer does with it, changes its row in the same commit. A cell marked
 - `POST /whatsapp-web-management/sessions/events`: a session's lifecycle word,
   posted directly.
 
+That is push, how the wire travels to a consumer that takes connections. The
+other way is pull: a session paired with `delivery: "pull"` posts nothing, and
+the same three wait in the bridge as one stream, in the order they happened,
+the lifecycle words among the batches, until its consumer reads them
+(`POST /sessions/{address}/pull`, in the README). An item is a batch or a
+lifecycle word, its body what push would have posted; a medium's `uri` is a URL
+the consumer fetches from the bridge with its bearer, there until the item
+naming it is read. Everything below holds the same either way.
+
 ## Two kinds: content and room lines
 
 **Content** is something someone says in the chat. It has an author, its own

@@ -342,14 +342,18 @@ const PICTURE_TIMEOUT = 30 * time.Second
 // pictureOf is a person's profile picture as the receiver keeps it: the one kept
 // already while WhatsApp names the same picture, else its thumbnail fetched and
 // stored through /media as a picture. Empty when they have none, or none this
-// account may see.
+// account may see. A stream keeps a picture only until the profile carrying it
+// is read, so a pull session's picture is fetched and handed over with every
+// profile: the one before is gone from the bridge, and its uri with it.
 func (m *Manager) pictureOf(ctx context.Context, session *Session, person queuedPerson, pictureID string) string {
 	if pictureID == "" {
 		return ""
 	}
-	if keptID, kept, err := m.store.ProfilePicture(ctx, session.Address, person.address); err == nil &&
-		keptID == pictureID && kept != "" {
-		return kept
+	if _, pulls := session.receiver.(*Stream); !pulls {
+		if keptID, kept, err := m.store.ProfilePicture(ctx, session.Address, person.address); err == nil &&
+			keptID == pictureID && kept != "" {
+			return kept
+		}
 	}
 	fetch := m.fetchPicture
 	if fetch == nil {
