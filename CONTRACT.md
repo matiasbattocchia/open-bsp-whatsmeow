@@ -190,10 +190,10 @@ What the bridge takes from these events and does not send:
 
 | Word | Bridge | OpenBSP | liquen |
 |---|---|---|---|
-| `connected` on pairing | sends | used: the account connected | used: `connected` |
+| `connected` on pairing, also of a number the bridge held, whose old session it replaces | sends | used: the account connected | used: `connected` |
 | `connected` on a reconnect (no `device_jid`) | sends | used: lifts a `replaced` or `outdated` issue, nothing else, and not while another organization has the number connected | used: `connected` |
 | `disconnected` | sends | ignored: whatsmeow reconnects by itself | used: `unavailable` |
-| `logged_out` | sends | used: disconnected, with an issue | used: `signed_out` |
+| `logged_out`, also to a replaced session's consumer when it is not the new pairing's, before that pairing's `connected` | sends | used: disconnected, with an issue | used: `signed_out` |
 | `temporary_ban` | sends | used: disconnected, with an issue | used: `suspended` |
 | `replaced` (`StreamReplaced`), two minutes later, unless the process ended or reconnected | sends | used: disconnected, with the issue `replaced` | used: `unavailable` |
 | `client_outdated` (`ClientOutdated`), once a process | sends | used: disconnected, with the issue `outdated` | used: `failing` |

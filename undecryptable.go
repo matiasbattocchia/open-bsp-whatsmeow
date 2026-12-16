@@ -93,6 +93,17 @@ func (s *Session) decrypted(id string) {
 	}
 }
 
+// stopAwaiting gives up every wait: a session another pairing replaced posts no
+// placeholder, which could land over the message its successor decrypted.
+func (s *Session) stopAwaiting() {
+	s.decryptMu.Lock()
+	defer s.decryptMu.Unlock()
+	for id, timer := range s.awaiting {
+		timer.Stop()
+		delete(s.awaiting, id)
+	}
+}
+
 // notePlaceholder remembers that id's row is a placeholder, forgetting the ones
 // too old to be replaced.
 func (s *Session) notePlaceholder(id string, now time.Time) {

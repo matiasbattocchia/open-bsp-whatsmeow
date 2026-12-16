@@ -248,9 +248,9 @@ func TestPullOverHTTP(t *testing.T) {
 		data, _ := io.ReadAll(resp.Body)
 		return resp, data
 	}
-	pull := func(body string) pullAnswer {
+	pullFrom := func(target, body string) pullAnswer {
 		t.Helper()
-		resp, data := call(http.MethodPost, pullURL, "t", body)
+		resp, data := call(http.MethodPost, target, "t", body)
 		if resp.StatusCode != http.StatusOK {
 			t.Fatalf("pull %s: %d %s", body, resp.StatusCode, data)
 		}
@@ -259,6 +259,10 @@ func TestPullOverHTTP(t *testing.T) {
 			t.Fatal(err)
 		}
 		return answer
+	}
+	pull := func(body string) pullAnswer {
+		t.Helper()
+		return pullFrom(pullURL, body)
 	}
 
 	if resp, _ := call(http.MethodPost, pullURL, "wrong", `{}`); resp.StatusCode != http.StatusUnauthorized {
@@ -317,8 +321,17 @@ func TestPullOverHTTP(t *testing.T) {
 		t.Errorf("a gone session that owes nothing: %d", resp.StatusCode)
 	}
 
-	m.sessions["5491122222222"] = &Session{Address: "5491122222222", Delivery: deliveryPush, receiver: m.openbsp}
-	if resp, _ := call(http.MethodPost, server.URL+"/sessions/5491122222222/pull", "t", `{}`); resp.StatusCode != http.StatusConflict {
+	// A number paired again to push: what its pull session left is read first.
+	pushed := "5491122222222"
+	pushedURL := server.URL + "/sessions/" + pushed + "/pull"
+	_ = m.stream.PostSessionEvent(SessionEvent{Event: "disconnected", OrganizationID: "org", Address: pushed})
+	m.sessions[pushed] = &Session{Address: pushed, Delivery: deliveryPush, receiver: m.openbsp}
+	if left := pullFrom(pushedURL, `{}`); len(left.Items) != 1 {
+		t.Fatalf("what a pull pairing left before a push one: %+v", left)
+	} else if done := pullFrom(pushedURL, `{"after": "`+left.Cursor+`"}`); len(done.Items) != 0 {
+		t.Fatalf("acknowledging it: %+v", done)
+	}
+	if resp, _ := call(http.MethodPost, pushedURL, "t", `{}`); resp.StatusCode != http.StatusConflict {
 		t.Errorf("a push session read: %d", resp.StatusCode)
 	}
 }

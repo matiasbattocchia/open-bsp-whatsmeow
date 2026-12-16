@@ -112,6 +112,10 @@ type Session struct {
 	// WhatsApp refused this session's client as outdated, and the receiver heard.
 	outdated atomic.Bool
 
+	// Another pairing of the number took this session's place (Manager.replace):
+	// what its client still hears is no longer the account's word.
+	retired atomic.Bool
+
 	// The people waiting for their profile's first read, or for another since
 	// WhatsApp said it changed (profiles.go).
 	profiles profileQueue
@@ -691,12 +695,17 @@ func (m *Manager) failPending(session *Session, reason string) {
 }
 
 // completePairing is called from the event handler on PairSuccess/Connected
-// of a session that has no address yet.
+// of a session that has no address yet. A number the bridge already holds is
+// paired again: the new session takes the old one's place (replace).
 func (m *Manager) completePairing(session *Session, ownJID types.JID) {
 	session.Address = ownJID.User
 	session.DeviceJID = ownJID.String()
 
 	m.mu.Lock()
+	old := m.sessions[session.Address]
+	if old != nil {
+		old.retired.Store(true) // first, so nothing the old client hears lands on the new one
+	}
 	m.sessions[session.Address] = session
 	m.mu.Unlock()
 
@@ -707,6 +716,10 @@ func (m *Manager) completePairing(session *Session, ownJID types.JID) {
 	}
 
 	ctx := context.Background()
+
+	if old != nil {
+		m.replace(ctx, old, session)
+	}
 
 	if err := m.store.SaveMapping(ctx, SessionMapping{
 		DeviceJID:      session.DeviceJID,
@@ -728,6 +741,55 @@ func (m *Manager) completePairing(session *Session, ownJID types.JID) {
 	}); err != nil {
 		m.log.Errorf("Notify connected for %s failed: %v", ownJID, err)
 	}
+}
+
+// UNLINK_WAIT is how long a replaced session's device is given to log out.
+const UNLINK_WAIT = 30 * time.Second
+
+// replace ends the session a new pairing of its number took the place of (retired),
+// before the new one says it is connected. Its client is heard no more, and its device
+// is logged out, so the phone lists the new device alone. What the bridge keeps for the
+// account goes, as at a logout: a pairing starts with none of it. What the old session
+// still owes is kept: its outbox rows go to its own receiver, and its stream stays the
+// number's, read on from where its consumer was. A consumer that is not the new
+// session's (another organization, delivery or receiver) hears logged_out, since
+// nothing of the number reaches it any more; the same one hears only the new pairing's
+// connected.
+func (m *Manager) replace(ctx context.Context, old, session *Session) {
+	m.log.Infof("Session %s paired again as %s: logging out %s", session.Address, session.DeviceJID, old.DeviceJID)
+	old.stopAwaiting()
+	if !old.sameConsumer(session) {
+		m.postSessionEvent(old, "logged_out", nil)
+	}
+	if err := m.store.ForgetAccount(ctx, old.DeviceJID, old.Address); err != nil {
+		m.log.Errorf("Forget %s's replaced device %s failed: %v", old.Address, old.DeviceJID, err)
+	}
+	go m.unlink(old)
+}
+
+// unlink logs a replaced session's device out of WhatsApp, which drops it from the
+// session store. One that cannot reach WhatsApp is dropped from the store all the
+// same: nothing runs it, a restart does not bring it back, and the phone lists it
+// until WhatsApp retires it or the person removes it.
+func (m *Manager) unlink(session *Session) {
+	ctx, cancel := context.WithTimeout(context.Background(), UNLINK_WAIT)
+	defer cancel()
+	err := session.Client.Logout(ctx)
+	if err == nil {
+		return
+	}
+	m.log.Warnf("Log out %s's replaced device %s failed, dropping it here only: %v",
+		session.Address, session.DeviceJID, err)
+	session.Client.Disconnect()
+	if err := session.Client.Store.Delete(ctx); err != nil {
+		m.log.Errorf("Drop %s's replaced device %s failed: %v", session.Address, session.DeviceJID, err)
+	}
+}
+
+// sameConsumer answers whether o's traffic reaches whoever s's does: the same
+// organization, by the same delivery, at the same receiver.
+func (s *Session) sameConsumer(o *Session) bool {
+	return s.OrganizationID == o.OrganizationID && s.Delivery == o.Delivery && s.WebhookURL == o.WebhookURL
 }
 
 // postLinkState reports a paired session's socket coming or going.
@@ -793,7 +855,9 @@ func (m *Manager) Logout(ctx context.Context, address string) error {
 // and its stream is still read.
 func (m *Manager) forget(ctx context.Context, session *Session) error {
 	m.mu.Lock()
-	delete(m.sessions, session.Address)
+	if m.sessions[session.Address] == session { // not a pairing that replaced it
+		delete(m.sessions, session.Address)
+	}
 	m.mu.Unlock()
 
 	return m.store.ForgetAccount(ctx, session.DeviceJID, session.Address)

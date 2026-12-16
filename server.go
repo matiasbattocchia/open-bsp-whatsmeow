@@ -1113,7 +1113,8 @@ type pullAnswer struct {
 // what the consumer got through, which leaves the bridge, and answers what
 // follows. A session the bridge no longer holds is still read for what it owes
 // (its logout's word, the batches before it); one that owes nothing is a 404,
-// the end of that stream. A push session has no stream to read.
+// the end of that stream. A push session has no stream to read, once what a pull
+// pairing of its number before it left is read.
 func (s *Server) handlePull(w http.ResponseWriter, r *http.Request) {
 	address := r.PathValue("address")
 	var req pullRequest
@@ -1137,23 +1138,30 @@ func (s *Server) handlePull(w http.ResponseWriter, r *http.Request) {
 	}
 
 	stream := s.manager.stream
-	if session := s.manager.Get(address); session != nil {
-		if _, pulls := session.receiver.(*Stream); !pulls {
-			http.Error(w, "session "+address+" delivers by push: its traffic is posted, not kept", http.StatusConflict)
-			return
-		}
-	} else {
+	session := s.manager.Get(address)
+	pulls := false
+	if session != nil {
+		_, pulls = session.receiver.(*Stream)
+	}
+	if !pulls {
+		// No session of the number pulls: one that did, logged out or paired again to
+		// push, is still read for what it owes, and then the address is what it is now.
 		holds, err := stream.Holds(r.Context(), address)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
-		if !holds {
+		switch {
+		case holds:
+			// Nothing lands in a stream no session feeds: there is nothing to wait for.
+			wait = 0
+		case session != nil:
+			http.Error(w, "session "+address+" delivers by push: its traffic is posted, not kept", http.StatusConflict)
+			return
+		default:
 			http.Error(w, "unknown session "+address, http.StatusNotFound)
 			return
 		}
-		// Nothing lands in a stream whose session is gone: there is nothing to wait for.
-		wait = 0
 	}
 
 	items, err := stream.Read(r.Context(), address, after, limit, wait)

@@ -130,6 +130,15 @@ services:
   contact names included. Neither ⇒ a full sync of `HISTORY_DAYS`. The phone
   hears the ask at pairing only; a session a restart brings back posts
   whatever history still comes.
+  Pairing a number the bridge already holds replaces that session once the
+  new device is paired: the old device is logged out, so the phone lists the
+  new one alone, and nothing it still hears is posted. What the bridge keeps
+  for the account goes, as at a logout, and what the old session owes stays:
+  its outbox's batches go to its own receiver, and a pull session's unread
+  stream is the number's, read on before the new pairing's `connected`. Its
+  consumer hears `logged_out` first when it is not the new pairing's (another
+  organization, `delivery` or `webhook_url`); the same consumer hears only
+  `connected`, with the new `device_jid`.
 - `GET /sessions/pending/{session_id}` — poll during pairing (QR codes
   rotate ~20s): `{session_id, status: pending|paired|error, qr_code?,
   pairing_code?, address?, error?}`.
@@ -209,7 +218,10 @@ webhook batches, the media they name, profile pictures, session events.
   - Session events ride among the batches, so `logged_out` comes after the
     last batch before it. A session the bridge no longer holds is read until
     it owes nothing, then answers 404, as an address it never held does. A push
-    session's address answers 409.
+    session's address answers 409, once what a pull pairing of the number
+    before it left is read. A number paired again keeps its stream: a consumer
+    reads on from its cursor, through what the old session left, into the new
+    one's.
 - A file part's `uri`, and a profile's `picture`, is `media/<id>`: a URL
   relative to the one the consumer pulls from, which resolves to
   `GET /sessions/{address}/media/<id>`, read with the same bearer. The bytes

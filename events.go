@@ -22,6 +22,9 @@ import (
 // messages dedupe against the row the dispatcher committed, and phone-sent
 // messages land as outgoing rows — the smb_message_echoes equivalent.
 func (m *Manager) handleEvent(session *Session, evt any) {
+	if session.retired.Load() {
+		return // its number was paired again: the new session speaks for the account
+	}
 	switch v := evt.(type) {
 	case *events.PairSuccess:
 		if session.Address == "" {
