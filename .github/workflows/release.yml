@@ -1,5 +1,7 @@
 # A tag v* publishes the GitHub release of that tag: the binaries dist.sh builds, and their
-# SHA256SUMS. A push to a branch publishes nothing.
+# SHA256SUMS. Once the release is out, the Dockerfile's image of the same tag goes to GHCR,
+# ghcr.io/<owner>/<repo>:<tag>, for linux/amd64 and linux/arm64. A push to a branch
+# publishes nothing.
 name: release
 
 on:
@@ -25,3 +27,33 @@ jobs:
       - run: gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --generate-notes
         env:
           GH_TOKEN: ${{ github.token }}
+
+  # its own job, so a failed push reruns alone, without the release that is already out
+  image:
+    needs: release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      # the source label links the package to this repo; a multi-platform image is an
+      # index over one image per platform, so the index carries it as an annotation too
+      - uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ghcr.io/${{ github.repository }}:${{ github.ref_name }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.version=${{ github.ref_name }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          annotations: |
+            index:org.opencontainers.image.source=https://github.com/${{ github.repository }}

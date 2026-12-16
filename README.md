@@ -75,8 +75,12 @@ chmod +x bridge-linux-amd64
 DATABASE_URL=file:whatsmeow.db BRIDGE_TOKEN=change-me ./bridge-linux-amd64
 ```
 
-Self-hosters can use docker-compose (no published image yet — build from
-source):
+Each release is also an image, `ghcr.io/matiasbattocchia/open-bsp-whatsmeow:<tag>`
+(for example `:v0.3.0`), built from the Dockerfile for `linux/amd64` and
+`linux/arm64`; pin it by its digest to run exactly what was released.
+
+Self-hosters can use docker-compose, building from source as below, or with
+`image:` set to a release's image in place of `build:`:
 
 ```yaml
 services:
@@ -398,4 +402,5 @@ go build ./...   # or: docker build .
 ```
 
 A release is a tag: pushing `v<version>` runs the tests and publishes
-`dist.sh`'s files as the GitHub release of that tag.
+`dist.sh`'s files as the GitHub release of that tag, then pushes the
+Dockerfile's image of that tag to GHCR.
