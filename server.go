@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -41,21 +43,25 @@ func NewServer(cfg *Config, manager *Manager, log waLog.Logger) *Server {
 	return &Server{cfg: cfg, manager: manager, log: log}
 }
 
-// routes is the whole HTTP surface. The address book and the groups sit at
-// roots of their own because a pattern under /sessions/{address}/ overlaps
-// /sessions/pending/{id} on the path "/sessions/pending/<leaf>", and the mux
-// refuses to register two patterns neither of which is the more specific. The
-// stream's two routes stay under the session all the same: the read is a POST,
-// which no GET overlaps, and a medium is a segment deeper than any pairing.
-func (s *Server) routes() *http.ServeMux {
+// routes is the whole HTTP surface. A route under a session,
+// /sessions/{session}/<leaf>, overlaps /sessions/pending/{id} on the path
+// "/sessions/pending/<leaf>", and the mux refuses to register two patterns
+// neither of which is the more specific. So the session's routes are one family
+// with a mux of their own, reached through a single pattern that every pairing
+// route is more specific than; within it no pairing route competes.
+func (s *Server) routes() http.Handler {
+	session := http.NewServeMux()
+	session.HandleFunc("POST /sessions/{address}/pull", s.auth(s.handlePull))
+	session.HandleFunc("GET /sessions/{address}/media/{id}", s.auth(s.handleMedium))
+
 	mux := http.NewServeMux()
+	mux.HandleFunc("GET /capabilities", s.auth(s.handleCapabilities))
 	mux.HandleFunc("POST /dispatch", s.auth(s.handleDispatch))
 	mux.HandleFunc("POST /sessions", s.auth(s.handleCreateSession))
 	mux.HandleFunc("GET /sessions/pending/{id}", s.auth(s.handlePendingState))
 	mux.HandleFunc("GET /sessions/{address}", s.auth(s.handleSessionStatus))
 	mux.HandleFunc("DELETE /sessions/{address}", s.auth(s.handleLogout))
-	mux.HandleFunc("POST /sessions/{address}/pull", s.auth(s.handlePull))
-	mux.HandleFunc("GET /sessions/{address}/media/{id}", s.auth(s.handleMedium))
+	mux.Handle("/sessions/{session}/{leaf...}", session)
 	mux.HandleFunc("GET /contacts/{address}", s.auth(s.handleContacts))
 	mux.HandleFunc("GET /profiles/{address}/{peer}", s.auth(s.handleProfile))
 	mux.HandleFunc("GET /groups/{address}", s.auth(s.handleGroups))
@@ -65,7 +71,7 @@ func (s *Server) routes() *http.ServeMux {
 	mux.HandleFunc("DELETE /groups/{address}/{group}", s.auth(s.handleLeaveGroup))
 	mux.HandleFunc("POST /groups/{address}/{group}/members", s.auth(s.handleAddMembers))
 	mux.HandleFunc("DELETE /groups/{address}/{group}/members", s.auth(s.handleRemoveMembers))
-	return mux
+	return withContract(mux)
 }
 
 func (s *Server) ListenAndServe() error {
@@ -85,17 +91,25 @@ func (s *Server) auth(next http.HandlerFunc) http.HandlerFunc {
 		defer func() {
 			if rec := recover(); rec != nil {
 				s.log.Errorf("panic in %s %s: %v\n%s", r.Method, r.URL.Path, rec, debug.Stack())
-				http.Error(w, fmt.Sprintf("panic: %v", rec), http.StatusInternalServerError)
+				apiError(w, r, http.StatusInternalServerError, "", fmt.Sprintf("panic: %v", rec), nil)
 			}
 		}()
 
-		token := r.Header.Get("Authorization")
-		if token != "Bearer "+s.cfg.BridgeToken {
-			http.Error(w, "unauthorized", http.StatusUnauthorized)
+		if !bearerMatches(r.Header.Get("Authorization"), s.cfg.BridgeToken) {
+			apiError(w, r, http.StatusUnauthorized, "unauthorized", "unauthorized", nil)
 			return
 		}
 		next(w, r)
 	}
+}
+
+// bearerMatches compares the Authorization header with the bridge's token in
+// constant time: both are hashed first, so neither the length nor any prefix of
+// the token shows in how long a refusal takes.
+func bearerMatches(header, token string) bool {
+	got := sha256.Sum256([]byte(header))
+	want := sha256.Sum256([]byte("Bearer " + token))
+	return subtle.ConstantTimeCompare(got[:], want[:]) == 1
 }
 
 // sendErrorStatus maps a failed WhatsApp request onto the dispatcher's
@@ -200,7 +214,7 @@ func (w *answerWriter) Write(b []byte) (int, error) {
 func (s *Server) handleDispatch(rw http.ResponseWriter, r *http.Request) {
 	var req dispatchRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(rw, err.Error(), http.StatusBadRequest)
+		apiError(rw, r, http.StatusBadRequest, "", err.Error(), nil)
 		return
 	}
 	// The dispatcher keeps the answer on its row; the log keeps it beside the
@@ -221,26 +235,26 @@ func (s *Server) handleDispatch(rw http.ResponseWriter, r *http.Request) {
 	session := s.manager.Get(req.Record.OrganizationAddress)
 	if session == nil {
 		// Unknown session is permanent from this bridge's point of view.
-		http.Error(w, "unknown session "+req.Record.OrganizationAddress, http.StatusNotFound)
+		apiError(w, r, http.StatusNotFound, "unknown_session", "unknown session "+req.Record.OrganizationAddress, nil)
 		return
 	}
 
 	if req.MediaURL != "" {
 		resolved, err := resolveMediaURL(session.receiver.Base(), req.MediaURL)
 		if err != nil {
-			http.Error(w, err.Error(), http.StatusUnprocessableEntity)
+			apiError(w, r, http.StatusUnprocessableEntity, "", err.Error(), nil)
 			return
 		}
 		req.MediaURL = resolved
 	}
 	if !session.Client.IsConnected() {
-		http.Error(w, "session not connected", http.StatusServiceUnavailable)
+		apiError(w, r, http.StatusServiceUnavailable, "not_connected", "session not connected", nil)
 		return
 	}
 
 	chat, err := dispatchChatJID(req)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusUnprocessableEntity)
+		apiError(w, r, http.StatusUnprocessableEntity, "", err.Error(), nil)
 		return
 	}
 
@@ -249,23 +263,23 @@ func (s *Server) handleDispatch(rw http.ResponseWriter, r *http.Request) {
 		written := chat
 		named, known, err := resolveChat(r.Context(), session, chat)
 		if err != nil {
-			http.Error(w, err.Error(), sendErrorStatus(err))
+			sendError(w, r, err)
 			return
 		}
 		if !known {
-			http.Error(w, "+"+chat.User+" is not on WhatsApp", http.StatusUnprocessableEntity)
+			apiError(w, r, http.StatusUnprocessableEntity, "refused", "+"+chat.User+" is not on WhatsApp", nil)
 			return
 		}
 		chat = named
 		message, status, err := buildOutgoingMessage(r, s.manager.store, session, chat, req)
 		if err != nil {
-			http.Error(w, err.Error(), status)
+			apiError(w, r, status, "", err.Error(), nil)
 			return
 		}
 
 		resp, err := session.Client.SendMessage(r.Context(), chat, message)
 		if err != nil {
-			http.Error(w, err.Error(), sendErrorStatus(err))
+			sendError(w, r, err)
 			return
 		}
 		if until, err := time.Parse(time.RFC3339, req.EngagedUntil); err == nil {
@@ -306,7 +320,7 @@ func (s *Server) handleDispatch(rw http.ResponseWriter, r *http.Request) {
 			if err := session.Client.SendChatPresence(
 				r.Context(), chat, types.ChatPresenceComposing, types.ChatPresenceMediaText,
 			); err != nil {
-				http.Error(w, err.Error(), sendErrorStatus(err))
+				sendError(w, r, err)
 				return
 			}
 		}
@@ -314,7 +328,7 @@ func (s *Server) handleDispatch(rw http.ResponseWriter, r *http.Request) {
 		if recent("read") {
 			_, _, senderSegment, id, err := parseExternalID(req.Record.ExternalID)
 			if err != nil {
-				http.Error(w, err.Error(), http.StatusUnprocessableEntity)
+				apiError(w, r, http.StatusUnprocessableEntity, "", err.Error(), nil)
 				return
 			}
 
@@ -326,7 +340,7 @@ func (s *Server) handleDispatch(rw http.ResponseWriter, r *http.Request) {
 			if err := session.Client.MarkRead(
 				r.Context(), []types.MessageID{id}, time.Now(), chat, sender,
 			); err != nil {
-				http.Error(w, err.Error(), sendErrorStatus(err))
+				sendError(w, r, err)
 				return
 			}
 		}
@@ -341,18 +355,18 @@ func (s *Server) handleDispatch(rw http.ResponseWriter, r *http.Request) {
 		// and every later message carries the name of.
 		name, status, err := buildContact(session, chat, req)
 		if err != nil {
-			http.Error(w, err.Error(), status)
+			apiError(w, r, status, "", err.Error(), nil)
 			return
 		}
 		patch := appstate.BuildContact(chat.ToNonAD(), name, !req.Contact.Remove)
 		if err := session.Client.SendAppState(r.Context(), patch); err != nil {
-			http.Error(w, err.Error(), sendErrorStatus(err))
+			sendError(w, r, err)
 			return
 		}
 		writeJSON(w, map[string]any{"status": "sent", "name": name})
 
 	default:
-		http.Error(w, "unknown dispatch type "+req.Type, http.StatusUnprocessableEntity)
+		apiError(w, r, http.StatusUnprocessableEntity, "", "unknown dispatch type "+req.Type, nil)
 	}
 }
 
@@ -1024,45 +1038,45 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		NoHistory bool `json:"no_history"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
+		apiError(w, r, http.StatusBadRequest, "", err.Error(), nil)
 		return
 	}
 	history := HistoryAsk{None: req.NoHistory}
 	if req.HistorySince != "" {
 		if req.NoHistory {
-			http.Error(w, "history_since and no_history: one or the other", http.StatusBadRequest)
+			apiError(w, r, http.StatusBadRequest, "", "history_since and no_history: one or the other", nil)
 			return
 		}
 		since, err := time.Parse(time.RFC3339, req.HistorySince)
 		if err != nil {
-			http.Error(w, "history_since must be an RFC 3339 time", http.StatusBadRequest)
+			apiError(w, r, http.StatusBadRequest, "", "history_since must be an RFC 3339 time", nil)
 			return
 		}
 		history.Since = since
 	}
 	if req.OrganizationID == "" {
-		http.Error(w, "organization_id is required", http.StatusBadRequest)
+		apiError(w, r, http.StatusBadRequest, "", "organization_id is required", nil)
 		return
 	}
 	switch req.Delivery {
 	case "", deliveryPush:
 		req.Delivery = deliveryPush
 		if req.WebhookURL == "" && s.cfg.OpenBSPURL == "" {
-			http.Error(w, "webhook_url is required — this bridge has no OPENBSP_URL to fall back to", http.StatusBadRequest)
+			apiError(w, r, http.StatusBadRequest, "", "webhook_url is required — this bridge has no OPENBSP_URL to fall back to", nil)
 			return
 		}
 	case deliveryPull:
 		if req.WebhookURL != "" {
-			http.Error(w, "a session that pulls names no webhook_url: nobody is posted to", http.StatusBadRequest)
+			apiError(w, r, http.StatusBadRequest, "", "a session that pulls names no webhook_url: nobody is posted to", nil)
 			return
 		}
 	default:
-		http.Error(w, `delivery must be "push" or "pull"`, http.StatusBadRequest)
+		apiError(w, r, http.StatusBadRequest, "", `delivery must be "push" or "pull"`, nil)
 		return
 	}
 	if req.WebhookURL != "" {
 		if u, err := url.Parse(req.WebhookURL); err != nil || !u.IsAbs() {
-			http.Error(w, "webhook_url must be an absolute http(s) URL", http.StatusBadRequest)
+			apiError(w, r, http.StatusBadRequest, "", "webhook_url must be an absolute http(s) URL", nil)
 			return
 		}
 	}
@@ -1071,7 +1085,7 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		r.Context(), req.OrganizationID, req.PhoneNumber, req.AgentID, req.WebhookURL, req.Delivery, history,
 	)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		apiError(w, r, http.StatusInternalServerError, "", err.Error(), nil)
 		return
 	}
 
@@ -1084,7 +1098,7 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handlePendingState(w http.ResponseWriter, r *http.Request) {
 	state := s.manager.PendingState(r.PathValue("id"))
 	if state == nil {
-		http.Error(w, "unknown pairing session", http.StatusNotFound)
+		apiError(w, r, http.StatusNotFound, "unknown_pairing", "unknown pairing session", nil)
 		return
 	}
 	writeJSON(w, state)
@@ -1119,12 +1133,12 @@ func (s *Server) handlePull(w http.ResponseWriter, r *http.Request) {
 	address := r.PathValue("address")
 	var req pullRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
-		http.Error(w, err.Error(), http.StatusBadRequest)
+		apiError(w, r, http.StatusBadRequest, "", err.Error(), nil)
 		return
 	}
 	after, err := streamCursor(req.After)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
+		apiError(w, r, http.StatusBadRequest, "", err.Error(), nil)
 		return
 	}
 	limit := req.Limit
@@ -1148,7 +1162,7 @@ func (s *Server) handlePull(w http.ResponseWriter, r *http.Request) {
 		// push, is still read for what it owes, and then the address is what it is now.
 		holds, err := stream.Holds(r.Context(), address)
 		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
+			apiError(w, r, http.StatusInternalServerError, "", err.Error(), nil)
 			return
 		}
 		switch {
@@ -1156,17 +1170,17 @@ func (s *Server) handlePull(w http.ResponseWriter, r *http.Request) {
 			// Nothing lands in a stream no session feeds: there is nothing to wait for.
 			wait = 0
 		case session != nil:
-			http.Error(w, "session "+address+" delivers by push: its traffic is posted, not kept", http.StatusConflict)
+			apiError(w, r, http.StatusConflict, "push_session", "session "+address+" delivers by push: its traffic is posted, not kept", nil)
 			return
 		default:
-			http.Error(w, "unknown session "+address, http.StatusNotFound)
+			apiError(w, r, http.StatusNotFound, "unknown_session", "unknown session "+address, nil)
 			return
 		}
 	}
 
 	items, err := stream.Read(r.Context(), address, after, limit, wait)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		apiError(w, r, http.StatusInternalServerError, "", err.Error(), nil)
 		return
 	}
 	answer := pullAnswer{Items: items, Cursor: req.After}
@@ -1184,11 +1198,11 @@ func (s *Server) handlePull(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleMedium(w http.ResponseWriter, r *http.Request) {
 	medium, err := s.manager.stream.Medium(r.Context(), r.PathValue("address"), r.PathValue("id"))
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		apiError(w, r, http.StatusInternalServerError, "", err.Error(), nil)
 		return
 	}
 	if medium == nil {
-		http.Error(w, "no such medium: its item was read, or dropped past its window", http.StatusNotFound)
+		apiError(w, r, http.StatusNotFound, "gone", "no such medium: its item was read, or dropped past its window", nil)
 		return
 	}
 	w.Header().Set("Content-Type", medium.MimeType)
@@ -1201,7 +1215,7 @@ func (s *Server) handleMedium(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleSessionStatus(w http.ResponseWriter, r *http.Request) {
 	status := s.manager.Status(r.PathValue("address"))
 	if status == nil {
-		http.Error(w, "unknown session", http.StatusNotFound)
+		apiError(w, r, http.StatusNotFound, "unknown_session", "unknown session", nil)
 		return
 	}
 	writeJSON(w, status)
@@ -1216,21 +1230,21 @@ func (s *Server) handleSessionStatus(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleProfile(w http.ResponseWriter, r *http.Request) {
 	session := s.manager.Get(r.PathValue("address"))
 	if session == nil {
-		http.Error(w, "unknown session", http.StatusNotFound)
+		apiError(w, r, http.StatusNotFound, "unknown_session", "unknown session", nil)
 		return
 	}
 	peer := r.PathValue("peer")
 	if peer == "" || strings.Trim(peer, "0123456789") != "" {
-		http.Error(w, fmt.Sprintf("%q is not a phone number: digits only", peer), http.StatusUnprocessableEntity)
+		apiError(w, r, http.StatusUnprocessableEntity, "", fmt.Sprintf("%q is not a phone number: digits only", peer), nil)
 		return
 	}
 	if !session.Client.IsConnected() {
-		http.Error(w, "session not connected", http.StatusServiceUnavailable)
+		apiError(w, r, http.StatusServiceUnavailable, "not_connected", "session not connected", nil)
 		return
 	}
 	found, err := session.Client.IsOnWhatsApp(r.Context(), []string{"+" + peer})
 	if err != nil {
-		http.Error(w, err.Error(), sendErrorStatus(err))
+		sendError(w, r, err)
 		return
 	}
 	if len(found) == 0 || !found[0].IsIn {
@@ -1289,21 +1303,21 @@ func (s *Server) handleProfile(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleContacts(w http.ResponseWriter, r *http.Request) {
 	session := s.manager.Get(r.PathValue("address"))
 	if session == nil {
-		http.Error(w, "unknown session", http.StatusNotFound)
+		apiError(w, r, http.StatusNotFound, "unknown_session", "unknown session", nil)
 		return
 	}
 	query := strings.TrimSpace(r.URL.Query().Get("q"))
 	if query == "" {
-		http.Error(w, "a contact lookup needs a query", http.StatusUnprocessableEntity)
+		apiError(w, r, http.StatusUnprocessableEntity, "", "a contact lookup needs a query", nil)
 		return
 	}
 	if session.Client == nil || session.Client.Store == nil || session.Client.Store.Contacts == nil {
-		http.Error(w, "session keeps no address book", http.StatusServiceUnavailable)
+		apiError(w, r, http.StatusServiceUnavailable, "", "session keeps no address book", nil)
 		return
 	}
 	book, err := session.Client.Store.Contacts.GetAllContacts(r.Context())
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		apiError(w, r, http.StatusInternalServerError, "", err.Error(), nil)
 		return
 	}
 	digits := digitsOf(query)
@@ -1404,11 +1418,11 @@ const contactLimit = 25
 
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 	if err := s.manager.Logout(r.Context(), r.PathValue("address")); err != nil {
-		status := http.StatusInternalServerError
+		status, code := http.StatusInternalServerError, ""
 		if errors.Is(err, errUnknownSession) {
-			status = http.StatusNotFound
+			status, code = http.StatusNotFound, "unknown_session"
 		}
-		http.Error(w, err.Error(), status)
+		apiError(w, r, status, code, err.Error(), nil)
 		return
 	}
 	writeJSON(w, map[string]any{})

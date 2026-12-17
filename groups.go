@@ -261,11 +261,11 @@ func stampRoom(session *Session, room *WebhookRoom, facts groupFacts) {
 func (s *Server) groupSession(w http.ResponseWriter, r *http.Request) *Session {
 	session := s.manager.Get(r.PathValue("address"))
 	if session == nil {
-		http.Error(w, "unknown session "+r.PathValue("address"), http.StatusNotFound)
+		apiError(w, r, http.StatusNotFound, "unknown_session", "unknown session "+r.PathValue("address"), nil)
 		return nil
 	}
 	if !session.Client.IsConnected() {
-		http.Error(w, "session not connected", http.StatusServiceUnavailable)
+		apiError(w, r, http.StatusServiceUnavailable, "not_connected", "session not connected", nil)
 		return nil
 	}
 	return session
@@ -542,17 +542,17 @@ func (s *Server) handleCreateGroup(w http.ResponseWriter, r *http.Request) {
 	}
 	var req groupRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
+		apiError(w, r, http.StatusBadRequest, "", err.Error(), nil)
 		return
 	}
 	name := strings.TrimSpace(req.Name)
 	if name == "" {
-		http.Error(w, "a group needs a name", http.StatusUnprocessableEntity)
+		apiError(w, r, http.StatusUnprocessableEntity, "", "a group needs a name", nil)
 		return
 	}
 	members, err := memberJIDs(req.Members)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusUnprocessableEntity)
+		apiError(w, r, http.StatusUnprocessableEntity, "", err.Error(), nil)
 		return
 	}
 	info, err := session.Client.CreateGroup(r.Context(), whatsmeow.ReqCreateGroup{
@@ -560,7 +560,7 @@ func (s *Server) handleCreateGroup(w http.ResponseWriter, r *http.Request) {
 		Participants: members,
 	})
 	if err != nil {
-		http.Error(w, "create group: "+groupErrorText(err), groupErrorStatus(err))
+		apiError(w, r, groupErrorStatus(err), "", "create group: "+groupErrorText(err), nil)
 		return
 	}
 	session.noteGroupName(info.JID.String(), info.Name)
@@ -593,7 +593,7 @@ func (s *Server) handleGroups(w http.ResponseWriter, r *http.Request) {
 	}
 	groups, err := listGroups(session, session.Client.GetJoinedGroups, session.Client.GetGroupInfo)
 	if err != nil {
-		http.Error(w, "joined groups: "+groupErrorText(err), groupErrorStatus(err))
+		apiError(w, r, groupErrorStatus(err), "", "joined groups: "+groupErrorText(err), nil)
 		return
 	}
 	writeJSON(w, map[string]any{"groups": groups})
@@ -607,12 +607,12 @@ func (s *Server) handleGroup(w http.ResponseWriter, r *http.Request) {
 	}
 	jid, err := groupJID(r.PathValue("group"))
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusUnprocessableEntity)
+		apiError(w, r, http.StatusUnprocessableEntity, "", err.Error(), nil)
 		return
 	}
 	info, err := session.Client.GetGroupInfo(r.Context(), jid)
 	if err != nil {
-		http.Error(w, "group info: "+groupErrorText(err), groupErrorStatus(err))
+		apiError(w, r, groupErrorStatus(err), "", "group info: "+groupErrorText(err), nil)
 		return
 	}
 	session.noteGroupName(info.JID.String(), info.Name)
@@ -629,21 +629,21 @@ func (s *Server) handleRenameGroup(w http.ResponseWriter, r *http.Request) {
 	}
 	jid, err := groupJID(r.PathValue("group"))
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusUnprocessableEntity)
+		apiError(w, r, http.StatusUnprocessableEntity, "", err.Error(), nil)
 		return
 	}
 	var req groupRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
+		apiError(w, r, http.StatusBadRequest, "", err.Error(), nil)
 		return
 	}
 	name := strings.TrimSpace(req.Name)
 	if name == "" {
-		http.Error(w, "a group needs a name", http.StatusUnprocessableEntity)
+		apiError(w, r, http.StatusUnprocessableEntity, "", "a group needs a name", nil)
 		return
 	}
 	if err := session.Client.SetGroupName(r.Context(), jid, name); err != nil {
-		http.Error(w, "rename group: "+groupErrorText(err), groupErrorStatus(err))
+		apiError(w, r, groupErrorStatus(err), "", "rename group: "+groupErrorText(err), nil)
 		return
 	}
 	session.noteGroupName(jid.String(), name)
@@ -658,11 +658,11 @@ func (s *Server) handleLeaveGroup(w http.ResponseWriter, r *http.Request) {
 	}
 	jid, err := groupJID(r.PathValue("group"))
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusUnprocessableEntity)
+		apiError(w, r, http.StatusUnprocessableEntity, "", err.Error(), nil)
 		return
 	}
 	if err := session.Client.LeaveGroup(r.Context(), jid); err != nil {
-		http.Error(w, "leave group: "+groupErrorText(err), groupErrorStatus(err))
+		apiError(w, r, groupErrorStatus(err), "", "leave group: "+groupErrorText(err), nil)
 		return
 	}
 	writeJSON(w, map[string]any{})
@@ -678,28 +678,28 @@ func (s *Server) handleAddMembers(w http.ResponseWriter, r *http.Request) {
 	}
 	jid, err := groupJID(r.PathValue("group"))
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusUnprocessableEntity)
+		apiError(w, r, http.StatusUnprocessableEntity, "", err.Error(), nil)
 		return
 	}
 	var req groupRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
+		apiError(w, r, http.StatusBadRequest, "", err.Error(), nil)
 		return
 	}
 	members, err := memberJIDs(req.Members)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusUnprocessableEntity)
+		apiError(w, r, http.StatusUnprocessableEntity, "", err.Error(), nil)
 		return
 	}
 	seats, err := session.Client.UpdateGroupParticipants(
 		r.Context(), jid, members, whatsmeow.ParticipantChangeAdd,
 	)
 	if err != nil {
-		http.Error(w, "add members: "+groupErrorText(err), groupErrorStatus(err))
+		apiError(w, r, groupErrorStatus(err), "", "add members: "+groupErrorText(err), nil)
 		return
 	}
 	if failed := participantFailures(session, seats); len(failed) > 0 {
-		http.Error(w, "not added — "+strings.Join(failed, "; "), http.StatusUnprocessableEntity)
+		apiError(w, r, http.StatusUnprocessableEntity, "", "not added — "+strings.Join(failed, "; "), nil)
 		return
 	}
 	writeJSON(w, map[string]any{})
@@ -716,34 +716,34 @@ func (s *Server) handleRemoveMembers(w http.ResponseWriter, r *http.Request) {
 	}
 	jid, err := groupJID(r.PathValue("group"))
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusUnprocessableEntity)
+		apiError(w, r, http.StatusUnprocessableEntity, "", err.Error(), nil)
 		return
 	}
 	var req groupRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
+		apiError(w, r, http.StatusBadRequest, "", err.Error(), nil)
 		return
 	}
 	wanted, err := memberJIDs(req.Members)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusUnprocessableEntity)
+		apiError(w, r, http.StatusUnprocessableEntity, "", err.Error(), nil)
 		return
 	}
 	info, err := session.Client.GetGroupInfo(r.Context(), jid)
 	if err != nil {
-		http.Error(w, "group info: "+groupErrorText(err), groupErrorStatus(err))
+		apiError(w, r, groupErrorStatus(err), "", "group info: "+groupErrorText(err), nil)
 		return
 	}
 	session.noteAddressingMode(info.JID.String(), info.AddressingMode)
 	seats, missing := seatsOf(session, info, wanted)
 	if len(missing) > 0 {
-		http.Error(w, strings.Join(missing, ", ")+" not in the group", http.StatusNotFound)
+		apiError(w, r, http.StatusNotFound, "", strings.Join(missing, ", ")+" not in the group", nil)
 		return
 	}
 	if _, err := session.Client.UpdateGroupParticipants(
 		r.Context(), jid, seats, whatsmeow.ParticipantChangeRemove,
 	); err != nil {
-		http.Error(w, "remove members: "+groupErrorText(err), groupErrorStatus(err))
+		apiError(w, r, groupErrorStatus(err), "", "remove members: "+groupErrorText(err), nil)
 		return
 	}
 	writeJSON(w, map[string]any{})
