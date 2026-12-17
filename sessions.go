@@ -92,10 +92,13 @@ type Session struct {
 	rooms roomMemory
 
 	// A group's facts (groupFacts), kept from its last read until WhatsApp
-	// announces a change to it. joined is the account's groups read whole, at
-	// connect and daily since (groups.go).
+	// announces a change to it, and its member count as last known, which the
+	// change does not make unknown: the judge sizes a group by it (filter.go).
+	// joined is the account's groups read whole, at connect and daily since
+	// (groups.go).
 	factsMu sync.Mutex
 	facts   map[string]groupFacts
+	sizes   map[string]int
 	joined  joinedGroups
 
 	// The channels the account has been seen in, and whether it runs each
@@ -228,11 +231,45 @@ func (s *Session) cachedGroup(address string) (groupFacts, bool) {
 	return facts, ok
 }
 
-// forgetGroup drops a group's facts, so its next line reads them afresh.
+// forgetGroup drops a group's facts, so its next line reads them afresh. Its
+// member count is kept as last known (groupSize).
 func (s *Session) forgetGroup(address string) {
 	s.factsMu.Lock()
 	defer s.factsMu.Unlock()
+	if facts, ok := s.facts[address]; ok {
+		s.keepSize(address, facts.members)
+	}
 	delete(s.facts, address)
+}
+
+// noteGroupSize keeps a group's member count as an event says it, 0 saying
+// nothing.
+func (s *Session) noteGroupSize(address string, members int) {
+	s.factsMu.Lock()
+	defer s.factsMu.Unlock()
+	s.keepSize(address, members)
+}
+
+// keepSize keeps a member count, the facts' lock held.
+func (s *Session) keepSize(address string, members int) {
+	if members <= 0 {
+		return
+	}
+	if s.sizes == nil {
+		s.sizes = make(map[string]int)
+	}
+	s.sizes[address] = members
+}
+
+// groupSize is a group's member count: its facts', else the last one known
+// since they were forgotten; 0 when the bridge never knew it.
+func (s *Session) groupSize(address string) int {
+	s.factsMu.Lock()
+	defer s.factsMu.Unlock()
+	if facts, ok := s.facts[address]; ok {
+		return facts.members
+	}
+	return s.sizes[address]
 }
 
 // noteAddressingMode records what namespace a chat addresses people in.

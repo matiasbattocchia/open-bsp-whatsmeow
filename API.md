@@ -515,8 +515,9 @@ In order, the first that applies decides:
 3. A chat on `watch` is admitted.
 4. Mode `none`: refused.
 5. Mode `all`: admitted, unless `watch_only` refuses it. A group whose member
-   count the bridge does not know is admitted. Membership lines (`joined`,
-   `left`) skip this step: they are judged by mode and lists alone.
+   count the bridge does not know is read once to learn it, and admitted if
+   that read fails. Membership lines (`joined`, `left`) skip this step: they
+   are judged by mode and lists alone.
 
 No rule: everything passes. A rule that exists but cannot be read stops the
 session's intake until it can be, as a failed write does
@@ -546,8 +547,9 @@ writes a rule that names it. That changes no stored rule and no revision.
 
 The filter judges first, in each kind of event the platform hands over, before
 the bridge does anything that costs: before a medium is downloaded, a profile
-read, a group's or channel's info read, a poll or a bot's buttons stored, or a
-peer completed. A refused chat yields no item, only its [`chat_seen`](#seen-chats).
+read, a group's or channel's info read (but the one read of a group's size
+`min_members` needs), a poll or a bot's buttons stored, or a peer completed. A
+refused chat yields no item, only its [`chat_seen`](#seen-chats).
 
 What the bridge still does for a refused chat is what keeps its own state
 right: decryption and its ratchets, the platform's update state, its caches of

@@ -153,7 +153,7 @@ type filterItem struct {
 	// group's, a channel's or a list's JID; a direct chat's number and its LID
 	// (`<lid>@lid`), each when known.
 	refs []string
-	// A group's member count; 0 when the bridge does not know it.
+	// A group's member count as last known; 0 when the bridge does not know it.
 	members int
 }
 
@@ -183,7 +183,8 @@ func (v filterVerdict) String() string {
 // admit judges an item by the rule, in API.md's order, the first step that applies
 // deciding: what always passes; ignore, even over watch; watch; mode none; mode
 // all, unless watch_only refuses, which a membership line skips and a group of
-// unknown size passes. A nil rule admits everything.
+// unknown size passes (judgeChat reads its size first). A nil rule admits
+// everything.
 func (r *filterRule) admit(item filterItem) filterVerdict {
 	switch {
 	case r == nil:
@@ -218,8 +219,8 @@ func names(list map[string]bool, refs []string) bool {
 
 // filterChat is what the judge sees of an item of chat, from what the session holds
 // without a read of the network: the chat's kind, by its JID's server; a group's
-// member count, from its facts as last read (unknown when never read, or forgotten
-// since); a direct chat's number and LID, from the other JID the event names (alt:
+// member count as last known (groupSize: unknown when never read or said); a
+// direct chat's number and LID, from the other JID the event names (alt:
 // SenderAlt, RecipientAlt) or else the store's LID map, which whatsmeow keeps in
 // memory. An error is the LID map's: judged without it, a watch on the chat's other
 // spelling would miss.
@@ -229,9 +230,7 @@ func (s *Session) filterChat(chat, alt types.JID, line itemLine) (filterItem, er
 	switch chat.Server {
 	case types.GroupServer:
 		item.kind = chatGroup
-		if facts, ok := s.cachedGroup(chat.String()); ok {
-			item.members = facts.members
-		}
+		item.members = s.groupSize(chat.String())
 	case types.NewsletterServer:
 		item.kind = chatChannel
 	case types.BroadcastServer:
@@ -388,10 +387,19 @@ func (m *Manager) judgeChat(session *Session, chat, alt types.JID, line itemLine
 	}
 	verdict := rule.admit(item)
 	// a group of unknown size, passed for it, is judged by its size once the
-	// account's groups read whole in flight have it (groups.go)
+	// account's groups read whole in flight have it (groups.go), or else once a
+	// read of the group alone has; it passes only when neither tells
 	if verdict == admitMode && item.kind == chatGroup && item.line != lineMembership && item.members == 0 &&
-		rule.WatchOnly.MinMembers > 0 && m.awaitGroups(session) {
-		if facts, ok := session.cachedGroup(chat.ToNonAD().String()); ok {
+		rule.WatchOnly.MinMembers > 0 {
+		group := chat.ToNonAD()
+		facts, known := groupFacts{}, false
+		if m.awaitGroups(session) {
+			facts, known = session.cachedGroup(group.String())
+		}
+		if !known {
+			facts, known = m.readGroupSize(session, group)
+		}
+		if known {
 			item.members = facts.members
 			verdict = rule.admit(item)
 		}

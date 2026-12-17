@@ -192,7 +192,8 @@ func TestADirectChatIsJudgedUnderItsNumberAndItsLID(t *testing.T) {
 
 // watch_only's min_members judges a group by the facts the session keeps of it,
 // which intake holds without a read: once read, a large group is refused; before
-// it is read, or once WhatsApp said it changed, its size is unknown and it passes.
+// it is read its size is unknown and it passes. WhatsApp saying it changed makes
+// its facts forgotten but not its size, by which it is still refused.
 func TestAGroupIsSizedByItsKeptFacts(t *testing.T) {
 	rule := ruleOf(t, `{"revision": "a", "mode": "all", "watch_only": {"min_members": 50}}`)
 	group := types.NewJID("120363000000000001", types.GroupServer)
@@ -214,8 +215,8 @@ func TestAGroupIsSizedByItsKeptFacts(t *testing.T) {
 		t.Errorf("read as 60 members: %s, want refused by watch_only", got)
 	}
 	session.forgetGroup(group.String())
-	if got := judge(); got != admitMode {
-		t.Errorf("forgotten: %s, want it admitted", got)
+	if got := judge(); got != refuseWatchOnly {
+		t.Errorf("its facts forgotten: %s, want it still refused by its size", got)
 	}
 }
 

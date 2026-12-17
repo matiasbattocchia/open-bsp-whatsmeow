@@ -161,3 +161,52 @@ func TestAFailedGroupsReadStillConnects(t *testing.T) {
 		t.Errorf("the groups were read %d time(s) over two connects, want a read again after the failure", n)
 	}
 }
+
+// A group the rule refuses for its size stays refused after WhatsApp says
+// somebody joined it, and a group the account joins is sized by WhatsApp's word
+// of it: neither's next image is downloaded or kept, and neither is read for it.
+// Catches the size forgotten with a group's other facts, which passed a
+// 600-member group as one of unknown size.
+func TestALargeGroupStaysRefusedAfterAChangeInIt(t *testing.T) {
+	m, session, wire := judgedHarness(t, `{"revision": "a", "mode": "all", "watch_only": {"min_members": 50}}`)
+	wire.groupInfo = func(types.JID) (*types.GroupInfo, error) { return nil, errors.New("no group reads here") }
+	session.noteGroup(&types.GroupInfo{JID: largeJID, ParticipantCount: 600})
+	joined := types.NewJID("120363000000000061", types.GroupServer)
+
+	handled(t, m, session,
+		&events.GroupInfo{JID: largeJID, Timestamp: roomAt, Join: []types.JID{bobJID}},
+		&events.JoinedGroup{GroupInfo: types.GroupInfo{JID: joined, ParticipantCount: 600}},
+		imageIn(largeJID, anaJID, "G1"), imageIn(joined, anaJID, "J1"))
+	if n := wire.asked("Download"); n != 0 {
+		t.Errorf("a refused group's image was downloaded %d time(s)", n)
+	}
+	if ids := streamIDs(t, m.stream, session.key().String()); len(ids) != 0 {
+		t.Errorf("the large groups' images were taken in: %v", ids)
+	}
+	if n := wire.asked("GetGroupInfo"); n != 0 {
+		t.Errorf("a group of known size was read %d time(s) to judge it", n)
+	}
+}
+
+// A group whose size the bridge does not know is read on its own before its
+// first line is judged, once: a large one is refused, and one whose read fails is
+// admitted. Catches a group of unknown size passing min_members unread.
+func TestAGroupOfUnknownSizeIsReadBeforeItIsJudged(t *testing.T) {
+	m, session, wire := judgedHarness(t, `{"revision": "a", "mode": "all", "watch_only": {"min_members": 50}}`)
+	unread := types.NewJID("120363000000000062", types.GroupServer)
+	wire.groupInfo = func(jid types.JID) (*types.GroupInfo, error) {
+		if jid == unread {
+			return nil, errors.New("the read timed out")
+		}
+		return &types.GroupInfo{JID: jid, ParticipantCount: 600}, nil
+	}
+
+	handled(t, m, session, imageIn(largeJID, anaJID, "G1"), imageIn(largeJID, anaJID, "G2"), imageIn(unread, anaJID, "U1"))
+	ids := streamIDs(t, m.stream, session.key().String())
+	if len(ids) != 1 || !strings.HasSuffix(ids[0], ".U1") {
+		t.Errorf("the stream holds %v, want U1 alone: the large group refused, the unread one admitted", ids)
+	}
+	if n := wire.asked("GetGroupInfo"); n != 2 {
+		t.Errorf("the groups were read %d time(s), want each once", n)
+	}
+}

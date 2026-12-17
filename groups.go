@@ -138,6 +138,24 @@ func readGroup(session *Session, jid types.JID, read groupReader) (groupFacts, b
 	return facts, true
 }
 
+// readGroupSize reads the facts of a group whose size the judge needs and the
+// session does not know, kept as any read is: over the session's wire, while it
+// is linked, each call within the account's limit for groups (limits.go). ok is
+// false when it is not read.
+func (m *Manager) readGroupSize(session *Session, group types.JID) (groupFacts, bool) {
+	if !m.linked(session) {
+		return groupFacts{}, false
+	}
+	wire := m.wireOf(session)
+	return readGroup(session, group, func(ctx context.Context, jid types.JID) (info *types.GroupInfo, err error) {
+		err = m.limited(ctx, session, familyGroups, 0, func() (err error) {
+			info, err = wire.GetGroupInfo(ctx, jid)
+			return err
+		})
+		return info, err
+	})
+}
+
 // groupOf is readGroup over the session's own connection.
 func groupOf(session *Session, jid types.JID) (groupFacts, bool) {
 	if facts, ok := session.cachedGroup(jid.ToNonAD().String()); ok || session.Client == nil {
@@ -224,13 +242,14 @@ func listGroups(session *Session, list func(context.Context) ([]*types.GroupInfo
 
 // The account's groups are read whole as its session connects, and again once a
 // GROUPS_EVERY at most, so that every group's facts are known from the start:
-// watch_only judges a group by its member count, and a group of unknown size
-// passes it until its first line has it read. What is judged while the read is
-// in flight waits for it (awaitGroups). The read is one of the account's calls
+// watch_only judges a group by its member count, and a group of unknown size is
+// read on its own first (readGroupSize). What is judged while the read is in
+// flight waits for it (awaitGroups). The read is one of the account's calls
 // for groups (limits.go); one that fails, or is refused for a flood, leaves the
 // facts to be read a group at a time, as each group's first line does, and is
 // tried again on the next connect, or within GROUPS_TICK. A group joined since
-// is read on its own by its first line.
+// is sized by WhatsApp's word that the account joined it, and read on its own by
+// its first line.
 const (
 	GROUPS_EVERY = 24 * time.Hour
 	GROUPS_TICK  = time.Hour

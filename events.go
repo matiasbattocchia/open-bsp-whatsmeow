@@ -182,7 +182,9 @@ func (m *Manager) handle(session *Session, evt any) error {
 		if err != nil {
 			return err
 		}
+		// its facts are read afresh by its next line, but its size is the event's
 		session.forgetGroup(group.String())
+		session.noteGroupSize(group.String(), max(v.ParticipantCount, len(v.Participants)))
 		if verdict.admits() {
 			return m.postRoom(session, joinedGroup(session, v))
 		}
@@ -243,8 +245,8 @@ func (m *Manager) handle(session *Session, evt any) error {
 
 // handleGroupInfo posts a group's change as its room's line, judged by the facts
 // the session held of the group when the change came: the change makes them
-// forgotten, and a group of unknown size passes watch_only. A change the rule
-// refuses as the group's traffic may still say who came or went, which a
+// forgotten, all but the group's size, which watch_only judges by. A change the
+// rule refuses as the group's traffic may still say who came or went, which a
 // membership line says under the rule's mode and lists alone.
 func (m *Manager) handleGroupInfo(session *Session, v *events.GroupInfo) error {
 	group := v.JID.ToNonAD()
@@ -256,7 +258,8 @@ func (m *Manager) handleGroupInfo(session *Session, v *events.GroupInfo) error {
 	if err != nil {
 		return err
 	}
-	// whatever moved, the group's facts are read afresh by its next line
+	// whatever moved, the group's facts are read afresh by its next line; its size
+	// is kept as last known until then
 	session.forgetGroup(group.String())
 	change, ok := groupChange(session, v)
 	if !ok {
