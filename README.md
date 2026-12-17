@@ -104,8 +104,10 @@ with open-bsp-gotd, its Telegram twin: sessions keyed by owner and number, the
 stream filter, `chat_seen`, the read family, gaps, idempotent sends and the
 capabilities that say where the two platforms differ. v0.4.0 is built to serve
 it. v0.3.0 serves contract 1, the routes below, which contract 2 keeps
-unchanged for a consumer that does not send `Bridge-Contract: 2`. What follows
-is what is WhatsApp's own in them.
+unchanged for a consumer that does not send `Bridge-Contract: 2`. They name a
+session by its number, `{address}`, which keeps working while one owner holds
+the number and answers `409` once two do; contract 2's `<address>@<owner>`
+names either. What follows is what is WhatsApp's own in them.
 
 - `POST /dispatch` — called by `whatsapp-web-dispatcher`;
   `{type: "message"|"status", record, media_url?}` → `{external_id, status,
@@ -123,7 +125,8 @@ is what is WhatsApp's own in them.
   itself stays WhatsApp's: what the consumer sees of it is `sender_saved` on
   every later message from that person.
 - `POST /sessions` — `{organization_id, phone_number?, agent_id?, webhook_url?,
-  delivery?, history_since?, no_history?}` →
+  delivery?, history_since?, no_history?}` (`owner`, contract 2's name for
+  `organization_id`, wins when both come) →
   `{session_id, status: "pending", qr_code?}` or `{..., pairing_code?}`.
   `webhook_url` is where THIS session's traffic (webhook batches, media
   uploads, session events, relative `media_url` fetches) goes, kept with its
@@ -138,16 +141,17 @@ is what is WhatsApp's own in them.
   contact names included. Neither ⇒ a full sync of `HISTORY_DAYS`. The phone
   hears the ask at pairing only; a session a restart brings back posts
   whatever history still comes.
-  Pairing a number the bridge already holds replaces that session once the
+  An owner pairing a number it already holds replaces that session once the
   new device is paired, as [API.md](API.md#pairing-a-number-again) says; what
-  the bridge keeps for the account goes, as at a logout, and the old
-  session's outbox batches still go to its own receiver. Until sessions are
-  keyed by owner and number (v0.4.0), a pairing by another organization
-  replaces it too, and its consumer hears `logged_out`.
+  the bridge keeps for the session goes, as at a logout, and the old
+  session's outbox batches still go to its own receiver. Another owner's
+  pairing of the number is a session of its own, with its own linked device
+  and stream, and touches nothing of the first.
 - `GET /sessions/pending/{session_id}` — poll during pairing (QR codes
   rotate ~20s): `{session_id, status: pending|paired|error, qr_code?,
   pairing_code?, address?, error?}`.
-- `GET /sessions/{address}` — `{address, connected, logged_in}`.
+- `GET /sessions/{address}` — `{address, connected, logged_in}`, in contract
+  2's shape, which carries them.
 - `POST /sessions/{address}/pull`, `GET /sessions/{address}/media/{id}` — a
   pull session's stream and its media: [Pull delivery](#pull-delivery).
 - `GET /contacts/{address}?q=…` — the address book's read side:

@@ -1,0 +1,285 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"go.mau.fi/whatsmeow/types"
+	"go.mau.fi/whatsmeow/types/events"
+	waLog "go.mau.fi/whatsmeow/util/log"
+)
+
+// v0.3.0's consumers call the bridge without Bridge-Contract, naming sessions by
+// number: Sonar's sensor pulls, OpenBSP is pushed to. These replay their calls and
+// hold the answers to what v0.3.0 gave. A slice that changes what a call answers
+// adds its case here: nothing changes without the header or the rule.
+
+// compatServer is a bridge on st whose pairings complete without a network: the
+// first QR code is made up, and WhatsApp's word that the device paired is the
+// test's to give (pairNow).
+func compatServer(t *testing.T, st *Store, cfg *Config) (*Manager, *httptest.Server) {
+	t.Helper()
+	cfg.BridgeToken = "t"
+	m := NewManager(st, NewOpenBSP(cfg), waLog.Noop)
+	m.dial = func(_ context.Context, pending *PendingSession, _ string) (*PairingState, error) {
+		pending.mu.Lock()
+		pending.qrCode = "2@made-up"
+		pending.mu.Unlock()
+		return pending.state(), nil
+	}
+	server := httptest.NewServer(NewServer(cfg, m, waLog.Noop).routes())
+	t.Cleanup(server.Close)
+	return m, server
+}
+
+// pairNow completes the pairing POST /sessions answered, as number's device n.
+func pairNow(t *testing.T, m *Manager, answer []byte, number string) {
+	t.Helper()
+	var state PairingState
+	if err := json.Unmarshal(answer, &state); err != nil || state.SessionID == "" || state.Status != "pending" {
+		t.Fatalf("the pairing answered %s", answer)
+	}
+	m.mu.RLock()
+	pending := m.pending[state.SessionID]
+	m.mu.RUnlock()
+	m.handleEvent(pending.Session, &events.PairSuccess{ID: types.JID{User: number, Device: 3, Server: types.DefaultUserServer}})
+}
+
+func openStore(t *testing.T, path string) *Store {
+	t.Helper()
+	st, err := OpenStore(context.Background(), "file:"+path, waLog.Noop)
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+	}
+	t.Cleanup(func() { st.DB.Close() })
+	return st
+}
+
+// Sonar's sensor, a v0.3.0 client: it pairs to pull with no history, reads the
+// stream and its media by number, and sends by organization_address.
+func TestSonarsV030CallsAnswerAsV030Did(t *testing.T) {
+	m, server := compatServer(t, openStore(t, filepath.Join(t.TempDir(), "bridge.db")), &Config{})
+	number := "5491155550100"
+
+	resp, data := contractCall(t, server, http.MethodPost, "/sessions", "",
+		`{"organization_id": "acme", "delivery": "pull", "no_history": true}`)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("pairing: %d %s", resp.StatusCode, data)
+	}
+	var pairing map[string]any
+	if _ = json.Unmarshal(data, &pairing); pairing["qr_code"] == "" || pairing["qr_code"] == nil {
+		t.Fatalf("pairing answered no qr_code: %s", data)
+	}
+	pairingID, _ := pairing["session_id"].(string)
+	pairNow(t, m, data, number)
+	session := m.Get(sessionKey{owner: "acme", address: number})
+	if session == nil || session.Delivery != deliveryPull || !session.history.None {
+		t.Fatalf("the pairing made %+v, want acme's pull session with no history", session)
+	}
+
+	_, data = contractCall(t, server, http.MethodGet, "/sessions/pending/"+pairingID, "", "")
+	var paired map[string]any
+	if _ = json.Unmarshal(data, &paired); paired["status"] != "paired" || paired["address"] != number ||
+		paired["session_id"] != pairingID {
+		t.Errorf("the pairing's state: %s", data)
+	}
+
+	pull := func(body string) pullAnswer {
+		t.Helper()
+		resp, data := contractCall(t, server, http.MethodPost, "/sessions/"+number+"/pull", "", body)
+		var answer pullAnswer
+		if err := json.Unmarshal(data, &answer); err != nil || resp.StatusCode != http.StatusOK {
+			t.Fatalf("pull %s: %d %s", body, resp.StatusCode, data)
+		}
+		return answer
+	}
+	first := pull(`{"wait": 0}`)
+	var word SessionEvent
+	if len(first.Items) != 1 || json.Unmarshal(first.Items[0].Body, &word) != nil || word.Event != "connected" ||
+		word.OrganizationID != "acme" || word.Address != number || word.Extra["device_jid"] == nil {
+		t.Fatalf("the first read: %+v", first)
+	}
+
+	uri, _ := session.receiver.UploadMedia(session, "foto.jpg", "image/jpeg", []byte("jpeg"))
+	batch := WebhookBatch{OrganizationAddress: number, Messages: []WebhookMessage{{ExternalID: "x",
+		Content: MessageContent{Version: "1", Type: "file", Kind: "image", File: &FilePayload{MimeType: "image/jpeg", URI: uri}}}}}
+	_ = m.outbox.Deliver(session, batch)
+	second := pull(`{"after": "` + first.Cursor + `", "wait": 0}`)
+	var got WebhookBatch
+	if len(second.Items) != 1 || json.Unmarshal(second.Items[0].Body, &got) != nil || got.OrganizationAddress != number {
+		t.Fatalf("the batch: %+v", second)
+	}
+	fileURI := got.Messages[0].Content.File.URI
+	if !strings.HasPrefix(fileURI, "media/") || len(strings.TrimPrefix(fileURI, "media/")) != 16 {
+		t.Errorf("a medium's uri %q is not media/<16 hex>", fileURI)
+	}
+	base, _ := url.Parse(server.URL + "/sessions/" + number + "/pull")
+	ref, _ := url.Parse(fileURI)
+	medium := strings.TrimPrefix(base.ResolveReference(ref).String(), server.URL)
+	if resp, data := contractCall(t, server, http.MethodGet, medium, "", ""); resp.StatusCode != http.StatusOK || string(data) != "jpeg" {
+		t.Errorf("the medium by number: %d %q", resp.StatusCode, data)
+	}
+	pull(`{"after": "` + second.Cursor + `", "wait": 0}`)
+	if resp, data := contractCall(t, server, http.MethodGet, medium, "", ""); resp.StatusCode != http.StatusNotFound ||
+		string(data) != "no such medium: its item was read, or dropped past its window\n" {
+		t.Errorf("a read medium: %d %q", resp.StatusCode, data)
+	}
+
+	// this client never dialled: a send is refused as v0.3.0 refused it
+	resp, data = contractCall(t, server, http.MethodPost, "/dispatch", "", `{"type": "message", "record": {
+		"organization_address": "`+number+`", "conversation_address": "5491199990000", "content": {"type": "text", "text": "hola"}}}`)
+	if resp.StatusCode != http.StatusServiceUnavailable || string(data) != "session not connected\n" {
+		t.Errorf("a send by organization_address: %d %q", resp.StatusCode, data)
+	}
+
+	_, data = contractCall(t, server, http.MethodGet, "/sessions/"+number, "", "")
+	var status map[string]any
+	if _ = json.Unmarshal(data, &status); status["address"] != number || status["connected"] != false || status["logged_in"] != false {
+		t.Errorf("the session by number: %s", data)
+	}
+}
+
+// OpenBSP: it pairs by organization_id alone, onto the bridge's own receiver, and
+// hears the pairing's connected and the batches at that receiver.
+func TestOpenBSPsV030CallsAnswerAsV030Did(t *testing.T) {
+	var (
+		mu    sync.Mutex
+		heard []string
+	)
+	receiver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		heard = append(heard, r.URL.Path+" "+string(body))
+		mu.Unlock()
+	}))
+	defer receiver.Close()
+	m, server := compatServer(t, openStore(t, filepath.Join(t.TempDir(), "bridge.db")), &Config{OpenBSPURL: receiver.URL})
+	number := "5491166660200"
+
+	resp, data := contractCall(t, server, http.MethodPost, "/sessions", "", `{"organization_id": "org-1"}`)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("pairing: %d %s", resp.StatusCode, data)
+	}
+	pairNow(t, m, data, number)
+	session := m.Get(sessionKey{owner: "org-1", address: number})
+	if session == nil || session.Delivery != deliveryPush {
+		t.Fatalf("the pairing made %+v, want org-1's push session", session)
+	}
+	_ = m.outbox.Deliver(session, batchOf("posted"))
+
+	var posts []string
+	for deadline := time.Now().Add(5 * time.Second); len(posts) < 2 && time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+		mu.Lock()
+		posts = append([]string(nil), heard...)
+		mu.Unlock()
+	}
+	if len(posts) != 2 {
+		t.Fatalf("the receiver heard %q", posts)
+	}
+	path, body, _ := strings.Cut(posts[0], " ")
+	var word SessionEvent
+	if _ = json.Unmarshal([]byte(body), &word); path != "/whatsapp-web-management/sessions/events" ||
+		word.Event != "connected" || word.OrganizationID != "org-1" || word.Address != number || word.Extra["device_jid"] == nil {
+		t.Errorf("the pairing's word: %s", posts[0])
+	}
+	path, body, _ = strings.Cut(posts[1], " ")
+	var batch WebhookBatch
+	if _ = json.Unmarshal([]byte(body), &batch); path != "/whatsapp-web-webhook" || len(batch.Messages) != 1 ||
+		batch.Messages[0].ExternalID != "posted" || batch.OrganizationAddress == "" {
+		t.Errorf("the batch: %s", posts[1])
+	}
+
+	resp, data = contractCall(t, server, http.MethodPost, "/dispatch", "", `{"type": "message", "record": {
+		"organization_address": "5491100000001", "conversation_address": "5491199990000", "content": {"type": "text", "text": "hola"}}}`)
+	if resp.StatusCode != http.StatusNotFound || string(data) != "unknown session 5491100000001\n" {
+		t.Errorf("a send for a number the bridge does not hold: %d %q", resp.StatusCode, data)
+	}
+}
+
+// A v0.3.0 store opens with no step of the operator's: each session's rows move
+// under its key, its owner the organization it was paired with, and its consumer
+// reads on from the cursor it holds, the medium of an unread item still there. A
+// stream with no session left is read by its number alone, as before. Opening the
+// store again moves nothing.
+func TestAV030StoreOpensAndItsConsumerReadsOn(t *testing.T) {
+	ctx := context.Background()
+	fixture, err := os.ReadFile(filepath.Join("testdata", "v0.3.0.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "session.db")
+	if err := os.WriteFile(path, fixture, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	st := openStore(t, path)
+	m, server := compatServer(t, st, &Config{})
+
+	// what Start does, short of dialling
+	devices, err := st.Container.GetAllDevices(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, device := range devices {
+		mapping, err := st.GetMapping(ctx, device.ID.String())
+		if err != nil || mapping == nil {
+			t.Fatalf("the mapping of %s: %+v %v", device.ID, mapping, err)
+		}
+		m.register(device, mapping)
+	}
+	acme := m.Get(sessionKey{owner: "acme", address: "5491155550100"})
+	if acme == nil || m.Get(sessionKey{owner: "openbsp", address: "5491166660200"}) == nil {
+		t.Fatalf("the sessions came back as %v", m.Sessions(""))
+	}
+
+	// the consumer had items 1 and 2 in hand: reading after 2 answers 3 and 4
+	resp, data := contractCall(t, server, http.MethodPost, "/sessions/5491155550100/pull", "", `{"after": "2", "wait": 0}`)
+	var answer pullAnswer
+	if _ = json.Unmarshal(data, &answer); resp.StatusCode != http.StatusOK || len(answer.Items) != 2 ||
+		answer.Items[0].Cursor != "3" || answer.Items[1].Cursor != "4" {
+		t.Fatalf("reading on: %d %s", resp.StatusCode, data)
+	}
+	var photo WebhookBatch
+	_ = json.Unmarshal(answer.Items[0].Body, &photo)
+	medium := "/sessions/5491155550100/" + photo.Messages[0].Content.File.URI
+	if resp, data := contractCall(t, server, http.MethodGet, medium, "", ""); resp.StatusCode != http.StatusOK || string(data) != "jpeg" {
+		t.Errorf("an unread item's medium: %d %q", resp.StatusCode, data)
+	}
+	if read, err := st.ProfileRead(ctx, acme.key().String(), "5491199990000"); err != nil || !read {
+		t.Errorf("a profile acme read is to be read again: %v %v", read, err)
+	}
+	var owed string
+	if err := st.DB.QueryRowContext(ctx, `select address from bridge_outbox`).Scan(&owed); err != nil || owed != "5491166660200@openbsp" {
+		t.Errorf("the batch owed to OpenBSP is kept under %q (%v)", owed, err)
+	}
+
+	// the stream a logged-out session left, read by its number alone
+	resp, data = contractCall(t, server, http.MethodPost, "/sessions/5491177770300/pull", "", `{"wait": 0}`)
+	if _ = json.Unmarshal(data, &answer); resp.StatusCode != http.StatusOK || len(answer.Items) != 2 || answer.Items[1].Type != itemEvent {
+		t.Errorf("a stream no session holds: %d %s", resp.StatusCode, data)
+	}
+
+	if err := st.DB.Close(); err != nil {
+		t.Fatal(err)
+	}
+	again := openStore(t, path)
+	var bare int
+	if err := again.DB.QueryRowContext(ctx, `
+		select count(*) from bridge_stream where address = '5491155550100'`).Scan(&bare); err != nil || bare != 0 {
+		t.Errorf("reopened, %d of acme's items are under its number again (%v)", bare, err)
+	}
+	var keyed int
+	if err := again.DB.QueryRowContext(ctx, `
+		select count(*) from bridge_stream where address = '5491155550100@acme'`).Scan(&keyed); err != nil || keyed != 2 {
+		t.Errorf("reopened, acme's stream holds %d items, want its 2 unread (%v)", keyed, err)
+	}
+}

@@ -83,7 +83,7 @@ func TestSQLiteStoreRoundTrip(t *testing.T) {
 		t.Fatalf("GetMapping after update = %+v (err %v), want address %s", got, err, m.Address)
 	}
 
-	if err := st.ForgetAccount(ctx, m.DeviceJID, m.Address); err != nil {
+	if err := st.ForgetAccount(ctx, m.DeviceJID, sessionKey{owner: m.OrganizationID, address: m.Address}); err != nil {
 		t.Fatalf("ForgetAccount: %v", err)
 	}
 	if got, err = st.GetMapping(ctx, m.DeviceJID); err != nil {
@@ -93,9 +93,11 @@ func TestSQLiteStoreRoundTrip(t *testing.T) {
 	}
 }
 
-// A logged-out account leaves nothing in the bridge's tables but the batches it
+// A logged-out session leaves nothing in the bridge's tables but the batches it
 // still owes OpenBSP, and takes nothing of another account's — not even one whose
-// number starts with its own.
+// number starts with its own. Of another owner's session of the same number it
+// takes its own profiles read and nothing else: the polls, choices and votes are
+// the number's, and a vote the other owner hears next still reads.
 func TestForgetAccountDropsItsRowsAndNoOneElses(t *testing.T) {
 	ctx := context.Background()
 	st, err := OpenStore(ctx, "file:"+filepath.Join(t.TempDir(), "bridge.db"), waLog.Noop)
@@ -104,15 +106,30 @@ func TestForgetAccountDropsItsRowsAndNoOneElses(t *testing.T) {
 	}
 	defer st.DB.Close()
 
-	gone, kept := "5491100000000", "54911000000001"
+	gone, kept, shared := "5491100000000", "54911000000001", "5491133333333"
 	now := time.Now()
-	for _, address := range []string{gone, kept} {
-		poll := externalID(address, "5491122222222", address, "POLL")
+	for _, key := range []sessionKey{
+		{owner: "org", address: gone}, {owner: "org", address: kept},
+		{owner: "org", address: shared}, {owner: "other", address: shared},
+	} {
+		address := key.address
 		if err := st.SaveMapping(ctx, SessionMapping{
-			DeviceJID: address + ".0:1@s.whatsapp.net", OrganizationID: "org", Address: address,
+			DeviceJID: address + ".0:1@s.whatsapp.net/" + key.owner, OrganizationID: key.owner, Address: address,
 		}); err != nil {
 			t.Fatalf("SaveMapping: %v", err)
 		}
+		if err := st.SaveProfileRead(ctx, key.String(), "5491122222222", now, "1", "internal://media/x"); err != nil {
+			t.Fatalf("SaveProfileRead: %v", err)
+		}
+		if _, err := st.DB.ExecContext(ctx, `
+			insert into bridge_outbox (address, webhook_url, payload, queued_at)
+			values ($1, '', '{}', $2)`, key.String(), now.UnixMilli()); err != nil {
+			t.Fatalf("queue a batch: %v", err)
+		}
+		if key.owner == "other" {
+			continue // the number's own rows are the number's, kept once
+		}
+		poll := externalID(address, "5491122222222", address, "POLL")
 		if err := st.SavePoll(ctx, poll, PollData{Question: "¿Sí?", Options: []string{"Sí", "No"}}); err != nil {
 			t.Fatalf("SavePoll: %v", err)
 		}
@@ -123,18 +140,12 @@ func TestForgetAccountDropsItsRowsAndNoOneElses(t *testing.T) {
 		if err := st.SaveInteractive(ctx, interactive, json.RawMessage(`{"body":"Elegí"}`)); err != nil {
 			t.Fatalf("SaveInteractive: %v", err)
 		}
-		if err := st.SaveProfileRead(ctx, address, "5491122222222", now, "1", "internal://media/x"); err != nil {
-			t.Fatalf("SaveProfileRead: %v", err)
-		}
-		if _, err := st.DB.ExecContext(ctx, `
-			insert into bridge_outbox (address, webhook_url, payload, queued_at)
-			values ($1, '', '{}', $2)`, address, now.UnixMilli()); err != nil {
-			t.Fatalf("queue a batch: %v", err)
-		}
 	}
 
-	if err := st.ForgetAccount(ctx, gone+".0:1@s.whatsapp.net", gone); err != nil {
-		t.Fatalf("ForgetAccount: %v", err)
+	for _, key := range []sessionKey{{owner: "org", address: gone}, {owner: "org", address: shared}} {
+		if err := st.ForgetAccount(ctx, key.address+".0:1@s.whatsapp.net/"+key.owner, key); err != nil {
+			t.Fatalf("ForgetAccount: %v", err)
+		}
 	}
 
 	count := func(query, arg string) int {
@@ -147,20 +158,25 @@ func TestForgetAccountDropsItsRowsAndNoOneElses(t *testing.T) {
 	}
 	for _, c := range []struct {
 		table, query string
-		gone         int // rows left for the forgotten account
+		// rows left for the forgotten account, for the other account, and for
+		// the number another owner still holds
+		gone, kept, shared int
 	}{
-		{"bridge_sessions", `select count(*) from bridge_sessions where address = $1`, 0},
-		{"bridge_polls", `select count(*) from bridge_polls where external_id like 'wmw.' || $1 || '.%'`, 0},
-		{"bridge_poll_votes", `select count(*) from bridge_poll_votes where poll_id like 'wmw.' || $1 || '.%'`, 0},
-		{"bridge_interactive", `select count(*) from bridge_interactive where external_id like 'wmw.' || $1 || '.%'`, 0},
-		{"bridge_profiles", `select count(*) from bridge_profiles where account = $1`, 0},
-		{"bridge_outbox", `select count(*) from bridge_outbox where address = $1`, 1},
+		{"bridge_sessions", `select count(*) from bridge_sessions where address = $1`, 0, 1, 1},
+		{"bridge_polls", `select count(*) from bridge_polls where external_id like 'wmw.' || $1 || '.%'`, 0, 1, 1},
+		{"bridge_poll_votes", `select count(*) from bridge_poll_votes where poll_id like 'wmw.' || $1 || '.%'`, 0, 1, 1},
+		{"bridge_interactive", `select count(*) from bridge_interactive where external_id like 'wmw.' || $1 || '.%'`, 0, 1, 1},
+		{"bridge_profiles", `select count(*) from bridge_profiles where account like $1 || '@%'`, 0, 1, 1},
+		{"bridge_outbox", `select count(*) from bridge_outbox where address like $1 || '@%'`, 1, 1, 2},
 	} {
 		if n := count(c.query, gone); n != c.gone {
 			t.Errorf("%s: %d rows left for the forgotten account, want %d", c.table, n, c.gone)
 		}
-		if n := count(c.query, kept); n != 1 {
-			t.Errorf("%s: %d rows left for the other account, want 1", c.table, n)
+		if n := count(c.query, kept); n != c.kept {
+			t.Errorf("%s: %d rows left for the other account, want %d", c.table, n, c.kept)
+		}
+		if n := count(c.query, shared); n != c.shared {
+			t.Errorf("%s: %d rows left for the number another owner holds, want %d", c.table, n, c.shared)
 		}
 	}
 }
@@ -300,7 +316,7 @@ func TestContactsLookupAnswersTheBook(t *testing.T) {
 
 	manager := NewManager(st, nil, waLog.Noop)
 	session := &Session{Client: whatsmeow.NewClient(device, waLog.Noop), Address: own.User}
-	manager.sessions[session.Address] = session
+	manager.sessions[session.key()] = session
 	server := NewServer(&Config{}, manager, waLog.Noop)
 
 	// through the real route table, so the pattern is exercised along with the

@@ -165,7 +165,7 @@ func (m *Manager) readProfiles(session *Session) {
 	ticker := time.NewTicker(tick)
 	defer ticker.Stop()
 	for range ticker.C {
-		if m.Get(session.Address) != session {
+		if !m.holds(session) {
 			return
 		}
 		m.readWaiting(session)
@@ -188,7 +188,7 @@ func (m *Manager) readWaiting(session *Session) {
 	ctx := context.Background()
 	due := batch[:0]
 	for _, person := range batch {
-		read, err := m.store.ProfileRead(ctx, session.Address, person.address)
+		read, err := m.store.ProfileRead(ctx, session.key().String(), person.address)
 		if err != nil {
 			m.log.Errorf("Check profile of %s failed: %v", person.address, err)
 		}
@@ -237,7 +237,7 @@ func (m *Manager) postProfiles(ctx context.Context, session *Session, people []q
 			Address: person.address,
 			Extra:   map[string]any{"profile": profile},
 		})
-		if err := m.store.SaveProfileRead(ctx, session.Address, person.address, now, profile.PictureID, profile.Picture); err != nil {
+		if err := m.store.SaveProfileRead(ctx, session.key().String(), person.address, now, profile.PictureID, profile.Picture); err != nil {
 			m.log.Errorf("Note profile of %s read failed: %v", person.address, err)
 		}
 	}
@@ -287,7 +287,7 @@ func (m *Manager) watchOwnProfile(session *Session) {
 		ticker := time.NewTicker(OWN_PROFILE_TICK)
 		defer ticker.Stop()
 		for {
-			if m.Get(session.Address) != session {
+			if !m.holds(session) {
 				return
 			}
 			m.readOwnProfile(session, false)
@@ -320,17 +320,13 @@ func (m *Manager) readOwnProfile(session *Session, changed bool) {
 	now := time.Now()
 	profile := profileOf(info, now)
 	profile.Picture = m.pictureOf(ctx, session, self, info.PictureID)
-	if err := session.receiver.PostSessionEvent(SessionEvent{
-		Event:          "profile",
-		OrganizationID: session.OrganizationID,
-		Address:        session.Address,
-		AgentID:        session.AgentID,
-		Extra:          map[string]any{"profile": profile},
-	}); err != nil {
+	if err := session.receiver.PostSessionEvent(
+		session.word("profile", map[string]any{"profile": profile}),
+	); err != nil {
 		m.log.Errorf("Notify profile for %s failed: %v", session.Address, err)
 		return
 	}
-	if err := m.store.SaveProfileRead(ctx, session.Address, session.Address, now, profile.PictureID, profile.Picture); err != nil {
+	if err := m.store.SaveProfileRead(ctx, session.key().String(), session.Address, now, profile.PictureID, profile.Picture); err != nil {
 		m.log.Errorf("Note own profile of %s read failed: %v", session.Address, err)
 	}
 	own.readAt = now
@@ -350,7 +346,7 @@ func (m *Manager) pictureOf(ctx context.Context, session *Session, person queued
 		return ""
 	}
 	if _, pulls := session.receiver.(*Stream); !pulls {
-		if keptID, kept, err := m.store.ProfilePicture(ctx, session.Address, person.address); err == nil &&
+		if keptID, kept, err := m.store.ProfilePicture(ctx, session.key().String(), person.address); err == nil &&
 			keptID == pictureID && kept != "" {
 			return kept
 		}
@@ -367,7 +363,7 @@ func (m *Manager) pictureOf(ctx context.Context, session *Session, person queued
 	if len(data) == 0 {
 		return ""
 	}
-	uri, err := session.receiver.UploadPicture(session.Address, person.address+".jpg", mime, data)
+	uri, err := session.receiver.UploadPicture(session, person.address+".jpg", mime, data)
 	if err != nil {
 		m.log.Warnf("Store picture of %s for %s failed: %v", person.address, session.Address, err)
 		return ""

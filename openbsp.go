@@ -83,6 +83,10 @@ func mediaUploadTimeout(size int) time.Duration {
 // WebhookBatch mirrors the connector webhook contract: CONTRACT.md, and the
 // header of supabase/functions/generic-webhook/index.ts in open-bsp-api.
 type WebhookBatch struct {
+	// The session the batch is of, `<address>@<owner>` (sessionKey); the
+	// outbox stamps it as it takes the batch. Contract 1's consumers read the
+	// number off OrganizationAddress and pass over it.
+	Session             string `json:"session,omitempty"`
 	OrganizationAddress string `json:"organization_address"`
 	// True on history-import batches (pairing backfill) — the connector flags
 	// those rows so automation skips them; never set on live traffic.
@@ -459,15 +463,15 @@ var quoteEscaper = strings.NewReplacer("\\", "\\\\", `"`, "\\\"")
 // webhook (which has the service key) does the actual upload and enforces
 // the size cap. The part carries the medium's own type, so the receiver
 // names the bytes as what they are; a medium that says none goes as bytes.
-func (o *OpenBSP) UploadMedia(organizationAddress, name, mimeType string, data []byte) (string, error) {
-	return o.upload(organizationAddress, name, mimeType, data, "")
+func (o *OpenBSP) UploadMedia(session *Session, name, mimeType string, data []byte) (string, error) {
+	return o.upload(session.Address, name, mimeType, data, "")
 }
 
 // UploadPicture stores a profile picture as UploadMedia stores a medium, in the
 // receiver's folder for pictures: a profile holds its picture, where a message
 // holds its media, and the receiver keeps each while its holder does.
-func (o *OpenBSP) UploadPicture(organizationAddress, name, mimeType string, data []byte) (string, error) {
-	return o.upload(organizationAddress, name, mimeType, data, "pictures")
+func (o *OpenBSP) UploadPicture(session *Session, name, mimeType string, data []byte) (string, error) {
+	return o.upload(session.Address, name, mimeType, data, "pictures")
 }
 
 // upload posts bytes to /media, in folder when one is named.
@@ -561,9 +565,13 @@ func (o *OpenBSP) upload(organizationAddress, name, mimeType string, data []byte
 // when WhatsApp refuses this whatsmeow until the bridge is upgraded; `profile`
 // with what WhatsApp shows of the account itself (extra.profile, a person's
 // profile's shape), read when the session connects, daily, and when WhatsApp
-// says its picture or about changed.
+// says its picture or about changed. A word names its session both ways:
+// Session and Owner for contract 2, OrganizationID and Address for contract 1
+// (Session.word).
 type SessionEvent struct {
 	Event          string `json:"event"` // connected | disconnected | logged_out | temporary_ban | replaced | client_outdated | profile
+	Session        string `json:"session"`
+	Owner          string `json:"owner"`
 	OrganizationID string `json:"organization_id"`
 	Address        string `json:"address"`
 	// Empty for the org's shared inbox; set for a personal session.

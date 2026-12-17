@@ -57,10 +57,10 @@ func TestUploadMediaLabelsThePartWithItsType(t *testing.T) {
 	defer srv.Close()
 	o := NewOpenBSP(&Config{OpenBSPURL: srv.URL, BridgeToken: "t"})
 
-	if _, err := o.UploadMedia("549", "", "audio/ogg; codecs=opus", []byte("OggS")); err != nil {
+	if _, err := o.UploadMedia(&Session{Address: "549"}, "", "audio/ogg; codecs=opus", []byte("OggS")); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := o.UploadMedia("549", `a "b".pdf`, "", []byte("%PDF")); err != nil {
+	if _, err := o.UploadMedia(&Session{Address: "549"}, `a "b".pdf`, "", []byte("%PDF")); err != nil {
 		t.Fatal(err)
 	}
 	want := []string{"audio/ogg; codecs=opus file OggS", `application/octet-stream a "b".pdf %PDF`}
@@ -144,10 +144,10 @@ func TestUploadPictureNamesThePicturesFolder(t *testing.T) {
 	defer srv.Close()
 	o := NewOpenBSP(&Config{OpenBSPURL: srv.URL, BridgeToken: "t"})
 
-	if _, err := o.UploadPicture("549", "549.jpg", "image/jpeg", []byte("JPEG")); err != nil {
+	if _, err := o.UploadPicture(&Session{Address: "549"}, "549.jpg", "image/jpeg", []byte("JPEG")); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := o.UploadMedia("549", "", "image/jpeg", []byte("JPEG")); err != nil {
+	if _, err := o.UploadMedia(&Session{Address: "549"}, "", "image/jpeg", []byte("JPEG")); err != nil {
 		t.Fatal(err)
 	}
 	want := []string{`true:"pictures"`, `false:""`}

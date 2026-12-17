@@ -62,12 +62,9 @@ func (m *Manager) handleEvent(session *Session, evt any) {
 
 	case *events.LoggedOut:
 		m.log.Warnf("Session %s logged out (reason %d)", session.Address, v.Reason)
-		if err := session.receiver.PostSessionEvent(SessionEvent{
-			Event:          "logged_out",
-			OrganizationID: session.OrganizationID,
-			Address:        session.Address,
-			Extra:          map[string]any{"reason": int(v.Reason)},
-		}); err != nil {
+		if err := session.receiver.PostSessionEvent(
+			session.word("logged_out", map[string]any{"reason": int(v.Reason)}),
+		); err != nil {
 			m.log.Errorf("Notify logged_out for %s failed: %v", session.Address, err)
 		}
 		// The phone unlinked us: whatsmeow has already deleted the device, so
@@ -85,13 +82,7 @@ func (m *Manager) handleEvent(session *Session, evt any) {
 		if v.Expire > 0 {
 			extra["expire"] = int(v.Expire.Seconds())
 		}
-		if err := session.receiver.PostSessionEvent(SessionEvent{
-			Event:          "temporary_ban",
-			OrganizationID: session.OrganizationID,
-			Address:        session.Address,
-			AgentID:        session.AgentID,
-			Extra:          extra,
-		}); err != nil {
+		if err := session.receiver.PostSessionEvent(session.word("temporary_ban", extra)); err != nil {
 			m.log.Errorf("Notify temporary_ban for %s failed: %v", session.Address, err)
 		}
 
@@ -228,13 +219,7 @@ const REPLACED_GRACE = 2 * time.Minute
 
 // postSessionEvent tells the receiver's management function of a session's state.
 func (m *Manager) postSessionEvent(session *Session, event string, extra map[string]any) {
-	if err := session.receiver.PostSessionEvent(SessionEvent{
-		Event:          event,
-		OrganizationID: session.OrganizationID,
-		Address:        session.Address,
-		AgentID:        session.AgentID,
-		Extra:          extra,
-	}); err != nil {
+	if err := session.receiver.PostSessionEvent(session.word(event, extra)); err != nil {
 		m.log.Errorf("Notify %s for %s failed: %v", event, session.Address, err)
 	}
 }
@@ -818,7 +803,7 @@ func (m *Manager) buildContent(session *Session, evt *events.Message, downloadMe
 		return placeholder, fmt.Errorf("download media: %w", err)
 	}
 
-	uri, err := session.receiver.UploadMedia(session.Address, media.name, media.mime, data)
+	uri, err := session.receiver.UploadMedia(session, media.name, media.mime, data)
 	if err != nil {
 		return placeholder, fmt.Errorf("store media: %w", err)
 	}

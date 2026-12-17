@@ -6,6 +6,8 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -17,16 +19,20 @@ import (
 	waLog "go.mau.fi/whatsmeow/util/log"
 )
 
-// Session is one paired WhatsApp account: a whatsmeow client plus its
-// OpenBSP linkage. Address is the canonical bare digits of the session's own
-// number (organizations_addresses.address for the 'whatsapp-web' service).
+// Session is one owner's pairing of one WhatsApp account: a whatsmeow client
+// plus its consumer's linkage. Address is the canonical bare digits of the
+// session's own number (organizations_addresses.address for the 'whatsapp-web'
+// service). Two owners may pair one number, each a session of its own, with its
+// own linked device and its own stream.
 type Session struct {
 	Client *whatsmeow.Client
 	// The key of this session's bridge_sessions row. Kept here because a
 	// remote unlink has whatsmeow delete the device before it hands us the
 	// LoggedOut event, and by then Client.Store.ID is gone — the row would
 	// outlive the device with nothing left to name it.
-	DeviceJID      string
+	DeviceJID string
+	// The owner the pairing named (contract 2's `owner`, contract 1's
+	// `organization_id`): with Address, what names the session (key).
 	OrganizationID string
 	Address        string
 	// Empty for the org's shared inbox; set, the member whose personal
@@ -123,6 +129,47 @@ type Session struct {
 	// The account's own profile: when it was last read, and whether a watch
 	// reads it daily (profiles.go).
 	own ownProfile
+}
+
+// sessionKey names a session: its owner and its number. Written
+// `<address>@<owner>`, it is what a consumer names a session by in a path (the
+// owner percent-encoded there), what the bridge answers as `session` on the
+// pairing and on every batch and word, and what the session's rows in the
+// stream, the outbox and the profiles read are kept under.
+type sessionKey struct {
+	owner, address string
+}
+
+func (k sessionKey) String() string {
+	return k.address + "@" + k.owner
+}
+
+// parseSessionKey reads `<address>@<owner>`. An address holds no @, so the first
+// one splits; ok is false for an address alone, contract 1's name for a session.
+func parseSessionKey(raw string) (sessionKey, bool) {
+	address, owner, found := strings.Cut(raw, "@")
+	if !found {
+		return sessionKey{}, false
+	}
+	return sessionKey{owner: owner, address: address}, true
+}
+
+func (s *Session) key() sessionKey {
+	return sessionKey{owner: s.OrganizationID, address: s.Address}
+}
+
+// word is a lifecycle word about the session, naming it the way both contracts
+// do: contract 2 by session and owner, contract 1 by organization and address.
+func (s *Session) word(event string, extra map[string]any) SessionEvent {
+	return SessionEvent{
+		Event:          event,
+		Session:        s.key().String(),
+		Owner:          s.OrganizationID,
+		OrganizationID: s.OrganizationID,
+		Address:        s.Address,
+		AgentID:        s.AgentID,
+		Extra:          extra,
+	}
 }
 
 // noteGroup keeps what a read of a group says: its subject, the namespace it
@@ -223,7 +270,7 @@ type Manager struct {
 	log     waLog.Logger
 
 	mu       sync.RWMutex
-	sessions map[string]*Session        // by Address
+	sessions map[sessionKey]*Session    // by owner and number
 	pending  map[string]*PendingSession // by pairing session id
 
 	// How a profile and its picture are read (profiles.go), nil the session's own
@@ -231,6 +278,10 @@ type Manager struct {
 	userInfo     func(context.Context, *Session, []types.JID) (map[types.JID]types.UserInfo, error)
 	fetchPicture func(context.Context, *Session, types.JID) ([]byte, string, error)
 	profileTick  time.Duration
+
+	// How a pending pairing reaches WhatsApp and answers its first state, nil
+	// dialPairing: the session's own client.
+	dial func(ctx context.Context, pending *PendingSession, phoneNumber string) (*PairingState, error)
 }
 
 func NewManager(st *Store, openbsp *OpenBSP, log waLog.Logger) *Manager {
@@ -240,7 +291,7 @@ func NewManager(st *Store, openbsp *OpenBSP, log waLog.Logger) *Manager {
 		outbox:   NewOutbox(st.DB, openbsp, log.Sub("outbox")),
 		stream:   NewStream(st.DB, log.Sub("stream")),
 		log:      log,
-		sessions: make(map[string]*Session),
+		sessions: make(map[sessionKey]*Session),
 		pending:  make(map[string]*PendingSession),
 	}
 }
@@ -462,7 +513,7 @@ func (m *Manager) register(device *store.Device, mapping *SessionMapping) *Sessi
 	client.AddEventHandler(func(evt any) { m.handleEvent(session, evt) })
 
 	m.mu.Lock()
-	m.sessions[mapping.Address] = session
+	m.sessions[session.key()] = session
 	m.mu.Unlock()
 
 	return session
@@ -477,10 +528,66 @@ func (m *Manager) receiverFor(delivery, webhookURL string) Receiver {
 	return m.openbsp.at(webhookURL)
 }
 
-func (m *Manager) Get(address string) *Session {
+// Get is the session key names, nil when the bridge holds none.
+func (m *Manager) Get(key sessionKey) *Session {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	return m.sessions[address]
+	return m.sessions[key]
+}
+
+// holds answers whether session is still the one the bridge holds under its
+// key: not logged out, and not replaced by a pairing of its owner since.
+func (m *Manager) holds(session *Session) bool {
+	return m.Get(session.key()) == session
+}
+
+// ofAddress is every session of the number, one per owner that holds it.
+func (m *Manager) ofAddress(address string) []*Session {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	var found []*Session
+	for key, session := range m.sessions {
+		if key.address == address {
+			found = append(found, session)
+		}
+	}
+	return found
+}
+
+// Sessions is every session the bridge holds, or the owner's when one is named,
+// in the order of their keys.
+func (m *Manager) Sessions(owner string) []*Session {
+	m.mu.RLock()
+	found := make([]*Session, 0, len(m.sessions))
+	for key, session := range m.sessions {
+		if owner == "" || key.owner == owner {
+			found = append(found, session)
+		}
+	}
+	m.mu.RUnlock()
+	slices.SortFunc(found, func(a, b *Session) int { return strings.Compare(a.key().String(), b.key().String()) })
+	return found
+}
+
+// errAmbiguousSession is a number named alone, contract 1's way, that two
+// owners hold: which session it means is for the caller to say, by its key.
+var errAmbiguousSession = errors.New("ambiguous session")
+
+// Resolve is the session a route names: `<address>@<owner>`, or an address
+// alone, which names the one session of the number while one owner holds it.
+// It is nil when the bridge holds none.
+func (m *Manager) Resolve(ref string) (*Session, error) {
+	if key, ok := parseSessionKey(ref); ok {
+		return m.Get(key), nil
+	}
+	sessions := m.ofAddress(ref)
+	switch len(sessions) {
+	case 0:
+		return nil, nil
+	case 1:
+		return sessions[0], nil
+	}
+	return nil, fmt.Errorf("%w: %d owners hold %s, name one as %s@<owner>", errAmbiguousSession, len(sessions), ref, ref)
 }
 
 // PendingSession tracks an in-progress pairing so the UI can poll for QR
@@ -495,19 +602,26 @@ type PendingSession struct {
 	status      string // pending | paired | error
 	errMessage  string
 	createdAt   time.Time
+	// Paired, it took the place of a session its owner held for the number.
+	replaced bool
 }
 
 const pendingTTL = 10 * time.Minute
 
 // PairingState is the poll response relayed by whatsapp-web-management.
+// Pairing is contract 2's name for the id, SessionID contract 1's.
 type PairingState struct {
+	Pairing     string `json:"pairing"`
 	SessionID   string `json:"session_id"`
 	Status      string `json:"status"` // pending | paired | error
 	QRCode      string `json:"qr_code,omitempty"`
 	PairingCode string `json:"pairing_code,omitempty"`
-	// Set once paired: the organizations_addresses.address of the new session.
-	Address string `json:"address,omitempty"`
-	Error   string `json:"error,omitempty"`
+	// Set once paired: the organizations_addresses.address of the new session,
+	// its key, and whether it replaced a session its owner held for the number.
+	Address  string `json:"address,omitempty"`
+	Session  string `json:"session,omitempty"`
+	Replaced *bool  `json:"replaced,omitempty"`
+	Error    string `json:"error,omitempty"`
 }
 
 func (p *PendingSession) state() *PairingState {
@@ -522,7 +636,8 @@ func (p *PendingSession) state() *PairingState {
 		}
 	}
 
-	return &PairingState{
+	state := &PairingState{
+		Pairing:     p.ID,
 		SessionID:   p.ID,
 		Status:      status,
 		QRCode:      p.qrCode,
@@ -530,10 +645,16 @@ func (p *PendingSession) state() *PairingState {
 		Address:     p.Session.Address,
 		Error:       p.errMessage,
 	}
+	if status == "paired" {
+		replaced := p.replaced
+		state.Session = p.Session.key().String()
+		state.Replaced = &replaced
+	}
+	return state
 }
 
-// CreateSession starts pairing a new device and returns the initial pairing
-// state: a QR code string (rotated codes are picked up via PendingState
+// CreateSession starts pairing a new device for owner and returns the initial
+// pairing state: a QR code string (rotated codes are picked up via PendingState
 // polling) or, when phoneNumber is given, a phone pairing code. Pairing
 // completes asynchronously: on PairSuccess the event handler saves the
 // mapping, notifies whatsapp-web-management, and flips the pending status.
@@ -542,13 +663,13 @@ func (p *PendingSession) state() *PairingState {
 // unless delivery is pull, which keeps the traffic for its consumer to read.
 // history is what the pairing asks the phone for, which it hears only now.
 func (m *Manager) CreateSession(
-	ctx context.Context, organizationID, phoneNumber, agentID, webhookURL, delivery string,
+	ctx context.Context, owner, phoneNumber, agentID, webhookURL, delivery string,
 	history HistoryAsk,
 ) (*PairingState, error) {
 	device := m.store.Container.NewDevice()
 	session := &Session{
 		Client:         newClient(device, m.log.Sub("client/pairing")),
-		OrganizationID: organizationID,
+		OrganizationID: owner,
 		AgentID:        agentID,
 		WebhookURL:     webhookURL,
 		Delivery:       delivery,
@@ -575,6 +696,18 @@ func (m *Manager) CreateSession(
 	}
 	m.pending[pending.ID] = pending
 	m.mu.Unlock()
+
+	dial := m.dial
+	if dial == nil {
+		dial = dialPairing
+	}
+	return dial(ctx, pending, phoneNumber)
+}
+
+// dialPairing connects a pending pairing's client to WhatsApp and answers its
+// first state: the first QR code, or the code to type on the phone.
+func dialPairing(ctx context.Context, pending *PendingSession, phoneNumber string) (*PairingState, error) {
+	session := pending.Session
 
 	// The QR channel belongs to the QR flow ONLY. Phone pairing has its own
 	// out-of-band code, and the channel would still run its QR clock beside
@@ -695,23 +828,26 @@ func (m *Manager) failPending(session *Session, reason string) {
 }
 
 // completePairing is called from the event handler on PairSuccess/Connected
-// of a session that has no address yet. A number the bridge already holds is
-// paired again: the new session takes the old one's place (replace).
+// of a session that has no address yet. A number its owner already holds is
+// paired again: the new session takes the old one's place (replace). Another
+// owner's session of the number is another session, and the pairing touches
+// nothing of it.
 func (m *Manager) completePairing(session *Session, ownJID types.JID) {
 	session.Address = ownJID.User
 	session.DeviceJID = ownJID.String()
 
 	m.mu.Lock()
-	old := m.sessions[session.Address]
+	old := m.sessions[session.key()]
 	if old != nil {
 		old.retired.Store(true) // first, so nothing the old client hears lands on the new one
 	}
-	m.sessions[session.Address] = session
+	m.sessions[session.key()] = session
 	m.mu.Unlock()
 
 	if session.Pending != nil {
 		session.Pending.mu.Lock()
 		session.Pending.status = "paired"
+		session.Pending.replaced = old != nil
 		session.Pending.mu.Unlock()
 	}
 
@@ -732,13 +868,9 @@ func (m *Manager) completePairing(session *Session, ownJID types.JID) {
 		m.log.Errorf("Save mapping for %s failed: %v", ownJID, err)
 	}
 
-	if err := session.receiver.PostSessionEvent(SessionEvent{
-		Event:          "connected",
-		OrganizationID: session.OrganizationID,
-		Address:        session.Address,
-		AgentID:        session.AgentID,
-		Extra:          map[string]any{"device_jid": ownJID.String()},
-	}); err != nil {
+	if err := session.receiver.PostSessionEvent(
+		session.word("connected", map[string]any{"device_jid": ownJID.String()}),
+	); err != nil {
 		m.log.Errorf("Notify connected for %s failed: %v", ownJID, err)
 	}
 }
@@ -746,23 +878,23 @@ func (m *Manager) completePairing(session *Session, ownJID types.JID) {
 // UNLINK_WAIT is how long a replaced session's device is given to log out.
 const UNLINK_WAIT = 30 * time.Second
 
-// replace ends the session a new pairing of its number took the place of (retired),
-// before the new one says it is connected. Its client is heard no more, and its device
-// is logged out, so the phone lists the new device alone. What the bridge keeps for the
-// account goes, as at a logout: a pairing starts with none of it. What the old session
-// still owes is kept: its outbox rows go to its own receiver, and its stream stays the
-// number's, read on from where its consumer was. A consumer that is not the new
-// session's (another organization, delivery or receiver) hears logged_out, since
-// nothing of the number reaches it any more; the same one hears only the new pairing's
-// connected.
+// replace ends the session its owner's new pairing of the number took the place of
+// (retired), before the new one says it is connected. Its client is heard no more, and
+// its device is logged out, so the phone lists the new device alone. What the bridge
+// keeps for the session goes, as at a logout: a pairing starts with none of it. What
+// the old session still owes is kept: its outbox rows go to its own receiver, and its
+// stream stays the session's, read on from where its consumer was. A consumer the new
+// pairing does not reach (another delivery or receiver) hears logged_out, cause
+// "replaced", since nothing of the session reaches it any more; the same one hears only
+// the new pairing's connected.
 func (m *Manager) replace(ctx context.Context, old, session *Session) {
-	m.log.Infof("Session %s paired again as %s: logging out %s", session.Address, session.DeviceJID, old.DeviceJID)
+	m.log.Infof("Session %s paired again as %s: logging out %s", session.key(), session.DeviceJID, old.DeviceJID)
 	old.stopAwaiting()
 	if !old.sameConsumer(session) {
-		m.postSessionEvent(old, "logged_out", nil)
+		m.postSessionEvent(old, "logged_out", map[string]any{"cause": "replaced"})
 	}
-	if err := m.store.ForgetAccount(ctx, old.DeviceJID, old.Address); err != nil {
-		m.log.Errorf("Forget %s's replaced device %s failed: %v", old.Address, old.DeviceJID, err)
+	if err := m.store.ForgetAccount(ctx, old.DeviceJID, old.key()); err != nil {
+		m.log.Errorf("Forget %s's replaced device %s failed: %v", old.key(), old.DeviceJID, err)
 	}
 	go m.unlink(old)
 }
@@ -787,55 +919,69 @@ func (m *Manager) unlink(session *Session) {
 }
 
 // sameConsumer answers whether o's traffic reaches whoever s's does: the same
-// organization, by the same delivery, at the same receiver.
+// owner, by the same delivery, at the same receiver.
 func (s *Session) sameConsumer(o *Session) bool {
 	return s.OrganizationID == o.OrganizationID && s.Delivery == o.Delivery && s.WebhookURL == o.WebhookURL
 }
 
 // postLinkState reports a paired session's socket coming or going.
 func (m *Manager) postLinkState(session *Session, state string) {
-	m.log.Infof("Session %s %s", session.Address, state)
-	if err := session.receiver.PostSessionEvent(SessionEvent{
-		Event:          state,
-		OrganizationID: session.OrganizationID,
-		Address:        session.Address,
-		AgentID:        session.AgentID,
-	}); err != nil {
-		m.log.Errorf("Notify %s for %s failed: %v", state, session.Address, err)
+	m.log.Infof("Session %s %s", session.key(), state)
+	if err := session.receiver.PostSessionEvent(session.word(state, nil)); err != nil {
+		m.log.Errorf("Notify %s for %s failed: %v", state, session.key(), err)
 	}
 }
 
-// SessionStatus is what whatsapp-web-management's GET route relays to the UI.
+// SessionStatus is GET /sessions/{session}: contract 2's shape, which keeps
+// contract 1's address, connected and logged_in. WindowHours is the window
+// every session has until a session may ask its own; FilterRevision is null
+// while no rule is stored.
 type SessionStatus struct {
-	Address   string `json:"address"`
-	Connected bool   `json:"connected"`
-	LoggedIn  bool   `json:"logged_in"`
+	Session        string         `json:"session"`
+	Owner          string         `json:"owner"`
+	Address        string         `json:"address"`
+	AgentID        string         `json:"agent_id"`
+	Delivery       string         `json:"delivery"`
+	State          string         `json:"state"` // connected | connecting | disconnected
+	Connected      bool           `json:"connected"`
+	LoggedIn       bool           `json:"logged_in"`
+	WindowHours    int            `json:"window_hours"`
+	FilterRevision *string        `json:"filter_revision"`
+	Capabilities   map[string]any `json:"capabilities"`
 }
 
-func (m *Manager) Status(address string) *SessionStatus {
-	session := m.Get(address)
-	if session == nil {
-		return nil
+func (s *Session) status() SessionStatus {
+	connected, loggedIn := false, false
+	if s.Client != nil {
+		connected, loggedIn = s.Client.IsConnected(), s.Client.IsLoggedIn()
 	}
-	return &SessionStatus{
-		Address:   address,
-		Connected: session.Client.IsConnected(),
-		LoggedIn:  session.Client.IsLoggedIn(),
+	state := "disconnected"
+	switch {
+	case connected && loggedIn:
+		state = "connected"
+	case connected:
+		state = "connecting"
+	}
+	delivery := deliveryPush
+	if s.Delivery == deliveryPull {
+		delivery = deliveryPull
+	}
+	return SessionStatus{
+		Session:      s.key().String(),
+		Owner:        s.OrganizationID,
+		Address:      s.Address,
+		AgentID:      s.AgentID,
+		Delivery:     delivery,
+		State:        state,
+		Connected:    connected,
+		LoggedIn:     loggedIn,
+		WindowHours:  int(DELIVERY_WINDOW.Hours()),
+		Capabilities: map[string]any{},
 	}
 }
 
-// errUnknownSession is a logout for a session this bridge does not hold: one
-// WhatsApp logged out already, or never paired. The caller asked for what is
-// not there; nothing failed.
-var errUnknownSession = errors.New("unknown session")
-
-// Logout unpairs the device and removes it from the session store.
-func (m *Manager) Logout(ctx context.Context, address string) error {
-	session := m.Get(address)
-	if session == nil {
-		return fmt.Errorf("%w %s", errUnknownSession, address)
-	}
-
+// Logout unpairs the session's device and removes it from the session store.
+func (m *Manager) Logout(ctx context.Context, session *Session) error {
 	if err := session.Client.Logout(ctx); err != nil {
 		return fmt.Errorf("logout: %w", err)
 	}
@@ -850,15 +996,15 @@ func (m *Manager) Logout(ctx context.Context, address string) error {
 // forget drops everything this bridge keeps about a session whose device is
 // gone: the live entry, so a dispatch for the address is answered "unknown" —
 // which it now is — rather than "not connected"; the mapping row, so boot stops
-// looking for a device that no longer exists; and the account's rows in the
+// looking for a device that no longer exists; and the session's rows in the
 // bridge's tables (Store.ForgetAccount). Its outbox rows are still delivered,
 // and its stream is still read.
 func (m *Manager) forget(ctx context.Context, session *Session) error {
 	m.mu.Lock()
-	if m.sessions[session.Address] == session { // not a pairing that replaced it
-		delete(m.sessions, session.Address)
+	if m.sessions[session.key()] == session { // not a pairing that replaced it
+		delete(m.sessions, session.key())
 	}
 	m.mu.Unlock()
 
-	return m.store.ForgetAccount(ctx, session.DeviceJID, session.Address)
+	return m.store.ForgetAccount(ctx, session.DeviceJID, session.key())
 }

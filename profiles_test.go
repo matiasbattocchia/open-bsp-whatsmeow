@@ -46,7 +46,7 @@ func TestProfileOf(t *testing.T) {
 func TestAProfileIsReadTheFirstTimeTheAccountMeetsSomebody(t *testing.T) {
 	m, session, r := readingHarness(t)
 	m.profileTick = time.Millisecond
-	m.sessions = map[string]*Session{session.Address: session}
+	m.sessions = map[sessionKey]*Session{session.key(): session}
 
 	var (
 		mu    sync.Mutex
@@ -96,13 +96,13 @@ func TestAProfileIsReadTheFirstTimeTheAccountMeetsSomebody(t *testing.T) {
 	if asked := reads(); len(asked) != 2 || len(asked[1]) != 1 {
 		t.Fatalf("asked = %v, want the failed read and one more", asked)
 	}
-	if read, _ := m.store.ProfileRead(context.Background(), session.Address, anaJID.User); !read {
+	if read, _ := m.store.ProfileRead(context.Background(), session.key().String(), anaJID.User); !read {
 		t.Error("the read was not noted")
 	}
 
 	later := &Session{Client: session.Client, Address: session.Address, WebhookURL: session.WebhookURL, receiver: session.receiver}
 	m.mu.Lock()
-	m.sessions[later.Address] = later
+	m.sessions[later.key()] = later
 	m.mu.Unlock()
 	m.meet(later, anaJID, types.JID{})
 	time.Sleep(50 * time.Millisecond)
@@ -218,7 +218,7 @@ func TestTheAccountsOwnProfileIsASessionEvent(t *testing.T) {
 func TestAChangeSaidOfAProfileReadsItAgain(t *testing.T) {
 	m, session, r := readingHarness(t)
 	m.profileTick = 30 * time.Millisecond
-	m.sessions = map[string]*Session{session.Address: session}
+	m.sessions = map[sessionKey]*Session{session.key(): session}
 	self := types.NewJID(session.Address, types.DefaultUserServer)
 	stranger := types.NewJID("5491100000077", types.DefaultUserServer)
 
@@ -236,7 +236,7 @@ func TestAChangeSaidOfAProfileReadsItAgain(t *testing.T) {
 		}
 		return infos, nil
 	}
-	if err := m.store.SaveProfileRead(context.Background(), session.Address, anaJID.User, roomAt, "", ""); err != nil {
+	if err := m.store.SaveProfileRead(context.Background(), session.key().String(), anaJID.User, roomAt, "", ""); err != nil {
 		t.Fatal(err)
 	}
 

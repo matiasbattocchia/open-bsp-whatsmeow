@@ -259,7 +259,10 @@ func stampRoom(session *Session, room *WebhookRoom, facts groupFacts) {
 // groupSession answers the session a group route acts on, or writes the
 // refusal: an unknown session is permanent, a disconnected one transient.
 func (s *Server) groupSession(w http.ResponseWriter, r *http.Request) *Session {
-	session := s.manager.Get(r.PathValue("address"))
+	session, ok := s.session(w, r, r.PathValue("address"))
+	if !ok {
+		return nil
+	}
 	if session == nil {
 		apiError(w, r, http.StatusNotFound, "unknown_session", "unknown session "+r.PathValue("address"), nil)
 		return nil

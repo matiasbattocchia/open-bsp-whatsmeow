@@ -235,7 +235,8 @@ func finishOpen(ctx context.Context, db *sql.DB, dialect string, log waLog.Logge
 		return nil, fmt.Errorf("create bridge_poll_votes: %w", err)
 	}
 
-	// The people whose profile each account has read once (profiles.go).
+	// The people whose profile each session has read once (profiles.go), under
+	// the session's key.
 	if _, err := db.ExecContext(ctx, `
 		create table if not exists bridge_profiles (
 			account    text not null,
@@ -260,7 +261,67 @@ func finishOpen(ctx context.Context, db *sql.DB, dialect string, log waLog.Logge
 		}
 	}
 
+	if err := keySessionRows(ctx, db, log); err != nil {
+		return nil, fmt.Errorf("key rows by session: %w", err)
+	}
+
 	return &Store{DB: db, Container: container}, nil
+}
+
+// keySessionRows files the rows a bridge kept under a number alone, before
+// sessions were keyed by owner and number, under the session that number's
+// mapping names: the stream's items and media, the outbox's batches, and the
+// profiles read. Its owner is the organization the session was paired with. A
+// row already under a key holds an @, which no number does, so a row is moved
+// once and every start after finds nothing to move. A number two owners'
+// mappings name goes to the first by device: a bridge before keys held one
+// session per number, and its rows were that number's. Rows of a number no
+// mapping names stay as they are, read by the number alone (Stream.Keys).
+func keySessionRows(ctx context.Context, db *sql.DB, log waLog.Logger) error {
+	rows, err := db.QueryContext(ctx, `
+		select organization_id, address from bridge_sessions order by device_jid`)
+	if err != nil {
+		return err
+	}
+	var keys []sessionKey
+	for rows.Next() {
+		var key sessionKey
+		if err := rows.Scan(&key.owner, &key.address); err != nil {
+			rows.Close()
+			return err
+		}
+		keys = append(keys, key)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, key := range keys {
+		moved := int64(0)
+		for _, statement := range []string{
+			`update bridge_stream set address = $1 where address = $2`,
+			`update bridge_stream_media set address = $1 where address = $2`,
+			`update bridge_outbox set address = $1 where address = $2`,
+			`update bridge_profiles set account = $1 where account = $2`,
+		} {
+			result, err := tx.ExecContext(ctx, statement, key.String(), key.address)
+			if err != nil {
+				return err
+			}
+			n, _ := result.RowsAffected()
+			moved += n
+		}
+		if moved > 0 {
+			log.Infof("Filed %d row(s) of %s under its session %s", moved, key.address, key)
+		}
+	}
+	return tx.Commit()
 }
 
 // SessionMapping links a whatsmeow device to the OpenBSP organization and
@@ -311,30 +372,47 @@ func (s *Store) GetMapping(ctx context.Context, deviceJID string) (*SessionMappi
 	return &m, nil
 }
 
-// ForgetAccount drops what the bridge keeps for an account whose device is gone:
-// its mapping, the polls and choices its messages carried, the votes on its polls
-// and the profiles it read. OpenBSP holds the history, so a new pairing of the
-// number starts with none of it. Every such row is keyed by an external id, which
-// opens with the account's own number (externalID), or by the account itself.
-// The account's outbox rows stay, and its stream: they are what its consumer is
-// still owed, the word of the logout among them.
-func (s *Store) ForgetAccount(ctx context.Context, deviceJID, address string) error {
+// ForgetAccount drops what the bridge keeps for a session whose device is gone:
+// its mapping and the profiles it read, and, once no session of the number is
+// left, the polls and choices the account's messages carried and the votes on its
+// polls. OpenBSP holds the history, so a new pairing of the number starts with
+// none of it. A poll, a choice or a vote is keyed by an external id, which opens
+// with the account's own number (externalID), so every owner of the number reads
+// the same rows, and they go with the last of them. The session's outbox rows
+// stay, and its stream: they are what its consumer is still owed, the word of the
+// logout among them.
+func (s *Store) ForgetAccount(ctx context.Context, deviceJID string, key sessionKey) error {
 	tx, err := s.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
 
-	ids := "wmw." + address + ".%"
 	for _, statement := range []struct{ query, arg string }{
 		{`delete from bridge_sessions where device_jid = $1`, deviceJID},
-		{`delete from bridge_polls where external_id like $1`, ids},
-		{`delete from bridge_poll_votes where poll_id like $1`, ids},
-		{`delete from bridge_interactive where external_id like $1`, ids},
-		{`delete from bridge_profiles where account = $1`, address},
+		{`delete from bridge_profiles where account = $1`, key.String()},
 	} {
 		if _, err := tx.ExecContext(ctx, statement.query, statement.arg); err != nil {
 			return err
+		}
+	}
+
+	var others int
+	if err := tx.QueryRowContext(ctx, `
+		select count(*) from bridge_sessions where address = $1`, key.address,
+	).Scan(&others); err != nil {
+		return err
+	}
+	if others == 0 {
+		ids := "wmw." + key.address + ".%"
+		for _, query := range []string{
+			`delete from bridge_polls where external_id like $1`,
+			`delete from bridge_poll_votes where poll_id like $1`,
+			`delete from bridge_interactive where external_id like $1`,
+		} {
+			if _, err := tx.ExecContext(ctx, query, ids); err != nil {
+				return err
+			}
 		}
 	}
 	return tx.Commit()

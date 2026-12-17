@@ -33,10 +33,10 @@ func pullHarness(t *testing.T) (*Manager, *Session) {
 		outbox:   NewOutbox(st.DB, openbsp, waLog.Noop),
 		stream:   NewStream(st.DB, waLog.Noop),
 		log:      waLog.Noop,
-		sessions: map[string]*Session{},
+		sessions: map[sessionKey]*Session{},
 	}
 	session := &Session{Address: "5491100000000", OrganizationID: "org", Delivery: deliveryPull, receiver: m.stream}
-	m.sessions[session.Address] = session
+	m.sessions[session.key()] = session
 	return m, session
 }
 
@@ -69,17 +69,20 @@ func TestAPullSessionKeepsItsBatchesAndWordsInOneStream(t *testing.T) {
 		t.Fatalf("outbox holds %d (%v): nothing of a pull session is posted", owed, err)
 	}
 
-	items := readStream(t, m.stream, session.Address, "", 0)
+	items := readStream(t, m.stream, session.key().String(), "", 0)
 	if len(items) != 2 || items[0].Type != itemBatch || items[1].Type != itemEvent {
 		t.Fatalf("items = %+v, want the batch and then the word", items)
 	}
-	want, _ := json.Marshal(batchOf("before"))
+	stamped := batchOf("before")
+	stamped.Session = session.key().String()
+	want, _ := json.Marshal(stamped)
 	if !bytes.Equal(items[0].Body, want) {
 		t.Errorf("batch body = %s, want %s", items[0].Body, want)
 	}
 	var word SessionEvent
 	if err := json.Unmarshal(items[1].Body, &word); err != nil || word.Event != "logged_out" ||
-		word.Address != session.Address || word.OrganizationID != "org" {
+		word.Address != session.Address || word.OrganizationID != "org" ||
+		word.Session != session.key().String() || word.Owner != "org" {
 		t.Errorf("word = %s (%v)", items[1].Body, err)
 	}
 }
@@ -91,29 +94,29 @@ func TestAReadAcknowledgesThroughItsCursor(t *testing.T) {
 	for _, id := range []string{"a", "b", "c"} {
 		_ = m.outbox.Deliver(session, batchOf(id))
 	}
-	_ = m.outbox.Deliver(&Session{Address: "5491199999999", receiver: m.stream}, batchOf("theirs"))
+	_ = m.outbox.Deliver(&Session{Address: "5491199999999", OrganizationID: "org", receiver: m.stream}, batchOf("theirs"))
 
-	first := readStream(t, m.stream, session.Address, "", 0)
+	first := readStream(t, m.stream, session.key().String(), "", 0)
 	if len(first) != 3 {
 		t.Fatalf("first read = %d items, want the session's 3", len(first))
 	}
-	again := readStream(t, m.stream, session.Address, "", 0)
+	again := readStream(t, m.stream, session.key().String(), "", 0)
 	if len(again) != 3 || again[0].Cursor != first[0].Cursor {
 		t.Fatalf("an unacknowledged read is answered again: %+v", again)
 	}
 
 	restarted := NewStream(m.store.DB, waLog.Noop)
-	rest := readStream(t, restarted, session.Address, first[0].Cursor, 0)
+	rest := readStream(t, restarted, session.key().String(), first[0].Cursor, 0)
 	if len(rest) != 2 || rest[0].Cursor != first[1].Cursor || rest[1].Cursor != first[2].Cursor {
 		t.Fatalf("after the first: %+v", rest)
 	}
-	if left := readStream(t, restarted, session.Address, "", 0); len(left) != 2 {
+	if left := readStream(t, restarted, session.key().String(), "", 0); len(left) != 2 {
 		t.Fatalf("what the cursor passed is gone, the rest stays: %d left", len(left))
 	}
-	if done := readStream(t, restarted, session.Address, first[2].Cursor, 0); len(done) != 0 {
+	if done := readStream(t, restarted, session.key().String(), first[2].Cursor, 0); len(done) != 0 {
 		t.Fatalf("read through the last: %+v", done)
 	}
-	if theirs := readStream(t, restarted, "5491199999999", "", 0); len(theirs) != 1 {
+	if theirs := readStream(t, restarted, "5491199999999@org", "", 0); len(theirs) != 1 {
 		t.Errorf("another session's stream was touched: %+v", theirs)
 	}
 }
@@ -124,14 +127,14 @@ func TestAReadWaitsForTheNextItem(t *testing.T) {
 	m, session := pullHarness(t)
 
 	start := time.Now()
-	if items := readStream(t, m.stream, session.Address, "", 30*time.Millisecond); len(items) != 0 ||
+	if items := readStream(t, m.stream, session.key().String(), "", 30*time.Millisecond); len(items) != 0 ||
 		time.Since(start) < 30*time.Millisecond {
 		t.Fatalf("an empty wait answered %+v after %s", items, time.Since(start))
 	}
 
 	got := make(chan []StreamItem)
 	go func() {
-		items, _ := m.stream.Read(context.Background(), session.Address, 0, STREAM_LIMIT, 10*time.Second)
+		items, _ := m.stream.Read(context.Background(), session.key().String(), 0, STREAM_LIMIT, 10*time.Second)
 		got <- items
 	}()
 	time.Sleep(50 * time.Millisecond)
@@ -153,7 +156,7 @@ func TestAMediumGoesWithTheItemNamingIt(t *testing.T) {
 	m, session := pullHarness(t)
 	ctx := context.Background()
 
-	uri, err := session.receiver.UploadMedia(session.Address, "nota.ogg", "audio/ogg; codecs=opus", []byte("OggS"))
+	uri, err := session.receiver.UploadMedia(session, "nota.ogg", "audio/ogg; codecs=opus", []byte("OggS"))
 	if err != nil || !strings.HasPrefix(uri, "media/") {
 		t.Fatalf("UploadMedia = %q, %v", uri, err)
 	}
@@ -165,29 +168,29 @@ func TestAMediumGoesWithTheItemNamingIt(t *testing.T) {
 		t.Fatalf("Deliver: %v", err)
 	}
 
-	if other, _ := m.stream.Medium(ctx, "5491199999999", id); other != nil {
+	if other, _ := m.stream.Medium(ctx, "5491199999999@org", id); other != nil {
 		t.Error("another session's address reads the medium")
 	}
-	items := readStream(t, m.stream, session.Address, "", 0)
-	if medium, err := m.stream.Medium(ctx, session.Address, id); err != nil || medium == nil ||
+	items := readStream(t, m.stream, session.key().String(), "", 0)
+	if medium, err := m.stream.Medium(ctx, session.key().String(), id); err != nil || medium == nil ||
 		string(medium.Data) != "OggS" || medium.MimeType != "audio/ogg; codecs=opus" || medium.Name != "nota.ogg" {
 		t.Fatalf("medium before its item is acknowledged = %+v, %v", medium, err)
 	}
-	readStream(t, m.stream, session.Address, items[0].Cursor, 0)
-	if medium, _ := m.stream.Medium(ctx, session.Address, id); medium != nil {
+	readStream(t, m.stream, session.key().String(), items[0].Cursor, 0)
+	if medium, _ := m.stream.Medium(ctx, session.key().String(), id); medium != nil {
 		t.Fatal("the medium outlived its item")
 	}
 
 	window := DELIVERY_WINDOW
 	t.Cleanup(func() { DELIVERY_WINDOW = window })
-	stray, _ := session.receiver.UploadPicture(session.Address, "ana.jpg", "image/jpeg", []byte("jpeg"))
+	stray, _ := session.receiver.UploadPicture(session, "ana.jpg", "image/jpeg", []byte("jpeg"))
 	_ = m.outbox.Deliver(session, batchOf("late"))
 	DELIVERY_WINDOW = -time.Second
 	m.stream.sweep()
-	if left := readStream(t, m.stream, session.Address, "", 0); len(left) != 0 {
+	if left := readStream(t, m.stream, session.key().String(), "", 0); len(left) != 0 {
 		t.Errorf("an item past its window stayed: %+v", left)
 	}
-	if medium, _ := m.stream.Medium(ctx, session.Address, strings.TrimPrefix(stray, "media/")); medium != nil {
+	if medium, _ := m.stream.Medium(ctx, session.key().String(), strings.TrimPrefix(stray, "media/")); medium != nil {
 		t.Error("a medium no item named stayed past its window")
 	}
 }
@@ -195,7 +198,7 @@ func TestAMediumGoesWithTheItemNamingIt(t *testing.T) {
 // A medium larger than the stream keeps is refused, which makes it a placeholder.
 func TestTheStreamRefusesAMediumOverItsCap(t *testing.T) {
 	m, session := pullHarness(t)
-	if _, err := m.stream.UploadMedia(session.Address, "", "video/mp4", make([]byte, STREAM_MEDIA_MAX+1)); err == nil {
+	if _, err := m.stream.UploadMedia(session, "", "video/mp4", make([]byte, STREAM_MEDIA_MAX+1)); err == nil {
 		t.Fatal("an oversize medium was kept")
 	}
 }
@@ -221,7 +224,7 @@ func TestAPullSessionsPictureComesWithEveryProfile(t *testing.T) {
 		again[ana.address].Picture == first[ana.address].Picture {
 		t.Fatalf("pictures %q then %q, fetched %d", first[ana.address].Picture, again[ana.address].Picture, fetched)
 	}
-	items := readStream(t, m.stream, session.Address, "", 0)
+	items := readStream(t, m.stream, session.key().String(), "", 0)
 	if len(items) != 2 || !bytes.Contains(items[1].Body, []byte(again[ana.address].Picture)) {
 		t.Fatalf("items = %+v", items)
 	}
@@ -275,7 +278,7 @@ func TestPullOverHTTP(t *testing.T) {
 		t.Errorf("a cursor the stream never handed out: %d", resp.StatusCode)
 	}
 
-	uri, _ := session.receiver.UploadMedia(session.Address, "foto.jpg", "image/jpeg", []byte("jpeg"))
+	uri, _ := session.receiver.UploadMedia(session, "foto.jpg", "image/jpeg", []byte("jpeg"))
 	batch := batchOf("photo")
 	batch.Messages[0].Content = MessageContent{Version: "1", Type: "file", Kind: "image",
 		File: &FilePayload{MimeType: "image/jpeg", URI: uri}}
@@ -309,7 +312,7 @@ func TestPullOverHTTP(t *testing.T) {
 
 	// The session goes; what it owes is still read, and then its stream is done.
 	m.mu.Lock()
-	delete(m.sessions, session.Address)
+	delete(m.sessions, session.key())
 	m.mu.Unlock()
 	if last := pull(`{"after": "` + answer.Items[0].Cursor + `"}`); len(last.Items) != 1 {
 		t.Fatalf("a gone session's owed word: %+v", last)
@@ -324,8 +327,9 @@ func TestPullOverHTTP(t *testing.T) {
 	// A number paired again to push: what its pull session left is read first.
 	pushed := "5491122222222"
 	pushedURL := server.URL + "/sessions/" + pushed + "/pull"
-	_ = m.stream.PostSessionEvent(SessionEvent{Event: "disconnected", OrganizationID: "org", Address: pushed})
-	m.sessions[pushed] = &Session{Address: pushed, Delivery: deliveryPush, receiver: m.openbsp}
+	pushedKey := sessionKey{owner: "org", address: pushed}
+	_ = m.stream.PostSessionEvent(SessionEvent{Event: "disconnected", Session: pushedKey.String(), OrganizationID: "org", Address: pushed})
+	m.sessions[pushedKey] = &Session{Address: pushed, OrganizationID: "org", Delivery: deliveryPush, receiver: m.openbsp}
 	if left := pullFrom(pushedURL, `{}`); len(left.Items) != 1 {
 		t.Fatalf("what a pull pairing left before a push one: %+v", left)
 	} else if done := pullFrom(pushedURL, `{"after": "`+left.Cursor+`"}`); len(done.Items) != 0 {

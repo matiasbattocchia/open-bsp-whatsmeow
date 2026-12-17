@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"regexp"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -18,8 +19,8 @@ import (
 // aimed at the base its pairing named); a pull session's is the Stream, which
 // keeps everything for a consumer that accepts no connections and reads instead.
 type Receiver interface {
-	UploadMedia(organizationAddress, name, mimeType string, data []byte) (string, error)
-	UploadPicture(organizationAddress, name, mimeType string, data []byte) (string, error)
+	UploadMedia(session *Session, name, mimeType string, data []byte) (string, error)
+	UploadPicture(session *Session, name, mimeType string, data []byte) (string, error)
 	PostSessionEvent(event SessionEvent) error
 	// Base is what a relative media_url resolves against; "" when there is none.
 	Base() string
@@ -36,7 +37,7 @@ const (
 // a pod in a cluster, an agent in a sandbox. Everything a push session would post
 // is kept here instead, in the order it happened — the webhook batches, the media
 // they name, the lifecycle words — and the consumer reads it (POST
-// /sessions/{address}/pull), saying with each read how far it got. What it got
+// /sessions/{session}/pull), saying with each read how far it got. What it got
 // to is deleted then and only then, so delivery is at least once, and a restart
 // of either side resumes where the consumer said it was. Lifecycle words share
 // the batches' order, so `logged_out` comes after the last batch before it.
@@ -44,16 +45,17 @@ const (
 // What is never read is owed for DELIVERY_WINDOW, as a push session's undelivered
 // batch is, and then dropped and logged.
 //
-// The rows live in the session store beside the outbox. An item's id is its
-// place in the stream: ids grow, and a consumer's cursor is the id it read
-// through. A medium is a row of its own, named by the item that carries its uri,
-// and goes when that item does.
+// The rows live in the session store beside the outbox, under the session's key,
+// `<address>@<owner>` (sessionKey): each owner of a number reads a stream of its
+// own. An item's id is its place in the stream: ids grow, and a consumer's cursor
+// is the id it read through. A medium is a row of its own, named by the item that
+// carries its uri, and goes when that item does.
 type Stream struct {
 	db  *sql.DB
 	log waLog.Logger
 
 	mu    sync.Mutex
-	lanes map[string]*streamLane // by session address
+	lanes map[string]*streamLane // by session key
 }
 
 // streamLane is what one session's stream needs in memory.
@@ -108,22 +110,22 @@ func (s *Stream) Start() {
 	}()
 }
 
-func (s *Stream) lane(address string) *streamLane {
+func (s *Stream) lane(session string) *streamLane {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	lane, ok := s.lanes[address]
+	lane, ok := s.lanes[session]
 	if !ok {
 		lane = &streamLane{landed: make(chan struct{})}
-		s.lanes[address] = lane
+		s.lanes[session] = lane
 	}
 	return lane
 }
 
-// landed is what a reader of address's stream waits on: closed by the next item.
+// landed is what a reader of session's stream waits on: closed by the next item.
 // A reader takes it before it looks, so an item landing between the look and the
 // wait still wakes it.
-func (s *Stream) landed(address string) <-chan struct{} {
-	lane := s.lane(address)
+func (s *Stream) landed(session string) <-chan struct{} {
+	lane := s.lane(session)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return lane.landed
@@ -143,12 +145,12 @@ func (s *Stream) wake(lane *streamLane) {
 // random, so no text a person wrote names one by chance.
 var streamMedium = regexp.MustCompile(`"media/([0-9a-f]{16})"`)
 
-// Append adds an item to address's stream and wakes whoever waits on it. The
-// media the payload names become the item's, and go when it does.
-func (s *Stream) Append(address, kind string, payload []byte) error {
-	lane := s.lane(address)
+// Append adds an item to the stream of session, a session key, and wakes whoever
+// waits on it. The media the payload names become the item's, and go when it does.
+func (s *Stream) Append(session, kind string, payload []byte) error {
+	lane := s.lane(session)
 	lane.write.Lock()
-	err := s.insert(address, kind, payload)
+	err := s.insert(session, kind, payload)
 	lane.write.Unlock()
 	if err != nil {
 		return err
@@ -160,7 +162,7 @@ func (s *Stream) Append(address, kind string, payload []byte) error {
 // insert writes the item and names its media in one transaction: a reader never
 // sees the item before its media are its own, or acknowledging it would leave
 // them behind.
-func (s *Stream) insert(address, kind string, payload []byte) error {
+func (s *Stream) insert(session, kind string, payload []byte) error {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
@@ -171,7 +173,7 @@ func (s *Stream) insert(address, kind string, payload []byte) error {
 	if err := tx.QueryRow(`
 		insert into bridge_stream (address, kind, payload, queued_at)
 		values ($1, $2, $3, $4) returning id`,
-		address, kind, string(payload), time.Now().UnixMilli(),
+		session, kind, string(payload), time.Now().UnixMilli(),
 	).Scan(&id); err != nil {
 		return err
 	}
@@ -179,7 +181,7 @@ func (s *Stream) insert(address, kind string, payload []byte) error {
 		if _, err := tx.Exec(`
 			update bridge_stream_media set item = $1
 			where id = $2 and address = $3 and item is null`,
-			id, string(match[1]), address,
+			id, string(match[1]), session,
 		); err != nil {
 			return err
 		}
@@ -190,18 +192,18 @@ func (s *Stream) insert(address, kind string, payload []byte) error {
 // UploadMedia keeps a medium's bytes in the stream until the item naming it is
 // read, and answers the uri its file part carries: a URL relative to the one the
 // consumer pulls from, `media/<id>`, which resolves to GET
-// /sessions/{address}/media/<id>.
-func (s *Stream) UploadMedia(address, name, mimeType string, data []byte) (string, error) {
-	return s.keepMedium(address, name, mimeType, data)
+// /sessions/{session}/media/<id>.
+func (s *Stream) UploadMedia(session *Session, name, mimeType string, data []byte) (string, error) {
+	return s.keepMedium(session.key().String(), name, mimeType, data)
 }
 
 // UploadPicture keeps a profile picture as UploadMedia keeps a medium: the profile
 // carrying its uri is the item it goes with.
-func (s *Stream) UploadPicture(address, name, mimeType string, data []byte) (string, error) {
-	return s.keepMedium(address, name, mimeType, data)
+func (s *Stream) UploadPicture(session *Session, name, mimeType string, data []byte) (string, error) {
+	return s.keepMedium(session.key().String(), name, mimeType, data)
 }
 
-func (s *Stream) keepMedium(address, name, mimeType string, data []byte) (string, error) {
+func (s *Stream) keepMedium(session, name, mimeType string, data []byte) (string, error) {
 	if len(data) > STREAM_MEDIA_MAX {
 		return "", fmt.Errorf("a medium of %d bytes is over the %d the stream keeps", len(data), STREAM_MEDIA_MAX)
 	}
@@ -212,7 +214,7 @@ func (s *Stream) keepMedium(address, name, mimeType string, data []byte) (string
 	if _, err := s.db.Exec(`
 		insert into bridge_stream_media (id, address, mime_type, name, data, stored_at)
 		values ($1, $2, $3, $4, $5, $6)`,
-		id, address, mimeType, name, data, time.Now().UnixMilli(),
+		id, session, mimeType, name, data, time.Now().UnixMilli(),
 	); err != nil {
 		return "", err
 	}
@@ -226,7 +228,7 @@ func (s *Stream) PostSessionEvent(event SessionEvent) error {
 	if err != nil {
 		return err
 	}
-	return s.Append(event.Address, itemEvent, payload)
+	return s.Append(event.Session, itemEvent, payload)
 }
 
 // Base is empty: a pull session's consumer is reached by nobody, so a relative
@@ -257,12 +259,12 @@ func streamCursor(raw string) (int64, error) {
 	return id, nil
 }
 
-// Read acknowledges address's items through after, deleting them and their
+// Read acknowledges session's items through after, deleting them and their
 // media, and answers the oldest that follow, at most limit. With none to answer
 // it waits up to wait for one to land, and answers what came; nothing, once the
 // wait is over or the reader is gone.
-func (s *Stream) Read(ctx context.Context, address string, after int64, limit int, wait time.Duration) ([]StreamItem, error) {
-	if err := s.acknowledge(ctx, address, after); err != nil {
+func (s *Stream) Read(ctx context.Context, session string, after int64, limit int, wait time.Duration) ([]StreamItem, error) {
+	if err := s.acknowledge(ctx, session, after); err != nil {
 		return nil, err
 	}
 
@@ -273,8 +275,8 @@ func (s *Stream) Read(ctx context.Context, address string, after int64, limit in
 		expired = timer.C
 	}
 	for {
-		landed := s.landed(address)
-		items, err := s.items(ctx, address, after, limit)
+		landed := s.landed(session)
+		items, err := s.items(ctx, session, after, limit)
 		if err != nil || len(items) > 0 || expired == nil {
 			return items, err
 		}
@@ -288,29 +290,29 @@ func (s *Stream) Read(ctx context.Context, address string, after int64, limit in
 	}
 }
 
-// acknowledge deletes address's items through after, and the media they named.
-func (s *Stream) acknowledge(ctx context.Context, address string, after int64) error {
+// acknowledge deletes session's items through after, and the media they named.
+func (s *Stream) acknowledge(ctx context.Context, session string, after int64) error {
 	if after <= 0 {
 		return nil
 	}
 	if _, err := s.db.ExecContext(ctx, `
 		delete from bridge_stream_media where address = $1 and item <= $2`,
-		address, after,
+		session, after,
 	); err != nil {
 		return err
 	}
 	_, err := s.db.ExecContext(ctx, `
 		delete from bridge_stream where address = $1 and id <= $2`,
-		address, after,
+		session, after,
 	)
 	return err
 }
 
-func (s *Stream) items(ctx context.Context, address string, after int64, limit int) ([]StreamItem, error) {
+func (s *Stream) items(ctx context.Context, session string, after int64, limit int) ([]StreamItem, error) {
 	rows, err := s.db.QueryContext(ctx, `
 		select id, kind, payload from bridge_stream
 		where address = $1 and id > $2 order by id limit $3`,
-		address, after, limit,
+		session, after, limit,
 	)
 	if err != nil {
 		return nil, err
@@ -334,15 +336,41 @@ func (s *Stream) items(ctx context.Context, address string, after int64, limit i
 	return items, rows.Err()
 }
 
-// Holds answers whether address's stream still has anything to read.
-func (s *Stream) Holds(ctx context.Context, address string) (bool, error) {
+// Holds answers whether session's stream still has anything to read.
+func (s *Stream) Holds(ctx context.Context, session string) (bool, error) {
 	var one int
 	err := s.db.QueryRowContext(ctx, `
-		select 1 from bridge_stream where address = $1 limit 1`, address).Scan(&one)
+		select 1 from bridge_stream where address = $1 limit 1`, session).Scan(&one)
 	if err == sql.ErrNoRows {
 		return false, nil
 	}
 	return err == nil, err
+}
+
+// Keys answers the streams of a number that still have anything to read: one per
+// owner whose session of it left items, and the number alone for what a bridge
+// before sessions were keyed left with no session to own it.
+func (s *Stream) Keys(ctx context.Context, address string) ([]string, error) {
+	if address == "" || strings.Trim(address, "0123456789") != "" {
+		return nil, nil // not a number: no stream is kept under it
+	}
+	rows, err := s.db.QueryContext(ctx, `
+		select distinct address from bridge_stream
+		where address = $1 or address like $2 order by address`,
+		address, address+"@%")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var keys []string
+	for rows.Next() {
+		var key string
+		if err := rows.Scan(&key); err != nil {
+			return nil, err
+		}
+		keys = append(keys, key)
+	}
+	return keys, rows.Err()
 }
 
 // StreamMedium is a medium's bytes as the stream keeps them.
@@ -352,14 +380,14 @@ type StreamMedium struct {
 	Data     []byte
 }
 
-// Medium is the medium kept under id for address, or nil once it is gone: its
+// Medium is the medium kept under id for session, or nil once it is gone: its
 // item read, or dropped past the window.
-func (s *Stream) Medium(ctx context.Context, address, id string) (*StreamMedium, error) {
+func (s *Stream) Medium(ctx context.Context, session, id string) (*StreamMedium, error) {
 	var medium StreamMedium
 	err := s.db.QueryRowContext(ctx, `
 		select mime_type, name, data from bridge_stream_media
 		where id = $1 and address = $2`,
-		id, address,
+		id, session,
 	).Scan(&medium.MimeType, &medium.Name, &medium.Data)
 	if err == sql.ErrNoRows {
 		return nil, nil
@@ -385,17 +413,17 @@ func (s *Stream) sweep() {
 	}
 	for rows.Next() {
 		var (
-			address string
+			session string
 			count   int
 			since   int64
 		)
-		if err := rows.Scan(&address, &count, &since); err != nil {
+		if err := rows.Scan(&session, &count, &since); err != nil {
 			rows.Close()
 			s.log.Errorf("Look for stream items past their window failed: %v", err)
 			return
 		}
 		s.log.Errorf("%d item(s) for %s went unread since %s, dropping them",
-			count, address, time.UnixMilli(since).UTC().Format(time.RFC3339))
+			count, session, time.UnixMilli(since).UTC().Format(time.RFC3339))
 	}
 	rows.Close()
 

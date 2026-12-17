@@ -51,16 +51,17 @@ func NewServer(cfg *Config, manager *Manager, log waLog.Logger) *Server {
 // route is more specific than; within it no pairing route competes.
 func (s *Server) routes() http.Handler {
 	session := http.NewServeMux()
-	session.HandleFunc("POST /sessions/{address}/pull", s.auth(s.handlePull))
-	session.HandleFunc("GET /sessions/{address}/media/{id}", s.auth(s.handleMedium))
+	session.HandleFunc("POST /sessions/{session}/pull", s.auth(s.handlePull))
+	session.HandleFunc("GET /sessions/{session}/media/{id}", s.auth(s.handleMedium))
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /capabilities", s.auth(s.handleCapabilities))
 	mux.HandleFunc("POST /dispatch", s.auth(s.handleDispatch))
 	mux.HandleFunc("POST /sessions", s.auth(s.handleCreateSession))
+	mux.HandleFunc("GET /sessions", s.auth(s.handleSessions))
 	mux.HandleFunc("GET /sessions/pending/{id}", s.auth(s.handlePendingState))
-	mux.HandleFunc("GET /sessions/{address}", s.auth(s.handleSessionStatus))
-	mux.HandleFunc("DELETE /sessions/{address}", s.auth(s.handleLogout))
+	mux.HandleFunc("GET /sessions/{session}", s.auth(s.handleSessionStatus))
+	mux.HandleFunc("DELETE /sessions/{session}", s.auth(s.handleLogout))
 	mux.Handle("/sessions/{session}/{leaf...}", session)
 	mux.HandleFunc("GET /contacts/{address}", s.auth(s.handleContacts))
 	mux.HandleFunc("GET /profiles/{address}/{peer}", s.auth(s.handleProfile))
@@ -110,6 +111,56 @@ func bearerMatches(header, token string) bool {
 	got := sha256.Sum256([]byte(header))
 	want := sha256.Sum256([]byte("Bearer " + token))
 	return subtle.ConstantTimeCompare(got[:], want[:]) == 1
+}
+
+// session answers the session a route names (Manager.Resolve): by its key, a
+// route of contract 2's own, or by its number alone, contract 1's. ok is false
+// once the refusal is written, for a number two owners hold. An unknown session
+// is nil and ok, for the route to refuse in its own words.
+func (s *Server) session(w http.ResponseWriter, r *http.Request, ref string) (*Session, bool) {
+	if _, keyed := parseSessionKey(ref); keyed {
+		contract2Route(r)
+	}
+	session, err := s.manager.Resolve(ref)
+	if err != nil {
+		apiError(w, r, http.StatusConflict, "ambiguous_session", err.Error(), nil)
+		return nil, false
+	}
+	return session, true
+}
+
+// streamOf answers the stream a pull or a medium names, by the session's key,
+// and the session that feeds it, nil when none does any more. Named by its number
+// alone, the stream is the one session's of the number; with no session left,
+// it is what one left: one owner's, or what a bridge before keys kept under the
+// number. ok is false once the refusal is written, for a number two owners hold
+// or left a stream in.
+func (s *Server) streamOf(w http.ResponseWriter, r *http.Request) (string, *Session, bool) {
+	ref := r.PathValue("session")
+	session, ok := s.session(w, r, ref)
+	if !ok {
+		return "", nil, false
+	}
+	if session != nil {
+		return session.key().String(), session, true
+	}
+	if _, keyed := parseSessionKey(ref); keyed {
+		return ref, nil, true
+	}
+	keys, err := s.manager.stream.Keys(r.Context(), ref)
+	if err != nil {
+		apiError(w, r, http.StatusInternalServerError, "", err.Error(), nil)
+		return "", nil, false
+	}
+	switch len(keys) {
+	case 0:
+		return ref, nil, true
+	case 1:
+		return keys[0], nil, true
+	}
+	apiError(w, r, http.StatusConflict, "ambiguous_session",
+		fmt.Sprintf("%s: %d sessions of %s left a stream, name one as %s@<owner>", errAmbiguousSession, len(keys), ref, ref), nil)
+	return "", nil, false
 }
 
 // sendErrorStatus maps a failed WhatsApp request onto the dispatcher's
@@ -232,7 +283,10 @@ func (s *Server) handleDispatch(rw http.ResponseWriter, r *http.Request) {
 			req.Record.ConversationAddress, w.status, strings.TrimSpace(w.body.String()))
 	}()
 
-	session := s.manager.Get(req.Record.OrganizationAddress)
+	session, ok := s.session(w, r, req.Record.OrganizationAddress)
+	if !ok {
+		return
+	}
 	if session == nil {
 		// Unknown session is permanent from this bridge's point of view.
 		apiError(w, r, http.StatusNotFound, "unknown_session", "unknown session "+req.Record.OrganizationAddress, nil)
@@ -1014,6 +1068,10 @@ func namedChat(asked types.JID, found types.IsOnWhatsAppResponse) types.JID {
 
 func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 	var req struct {
+		// Whose session the pairing makes: with the number, what names it.
+		// organization_id, contract 1's name for it, is taken when owner is
+		// absent.
+		Owner          string `json:"owner"`
 		OrganizationID string `json:"organization_id"`
 		PhoneNumber    string `json:"phone_number"`
 		// Optional: pairs a personal session for this member instead of the
@@ -1054,8 +1112,16 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		}
 		history.Since = since
 	}
-	if req.OrganizationID == "" {
-		apiError(w, r, http.StatusBadRequest, "", "organization_id is required", nil)
+	owner := req.Owner
+	if owner == "" {
+		owner = req.OrganizationID
+	}
+	if owner == "" {
+		message := "organization_id is required"
+		if speaks2(r) {
+			message = "owner is required"
+		}
+		apiError(w, r, http.StatusBadRequest, "", message, nil)
 		return
 	}
 	switch req.Delivery {
@@ -1082,7 +1148,7 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 	}
 
 	result, err := s.manager.CreateSession(
-		r.Context(), req.OrganizationID, req.PhoneNumber, req.AgentID, req.WebhookURL, req.Delivery, history,
+		r.Context(), owner, req.PhoneNumber, req.AgentID, req.WebhookURL, req.Delivery, history,
 	)
 	if err != nil {
 		apiError(w, r, http.StatusInternalServerError, "", err.Error(), nil)
@@ -1128,9 +1194,9 @@ type pullAnswer struct {
 // follows. A session the bridge no longer holds is still read for what it owes
 // (its logout's word, the batches before it); one that owes nothing is a 404,
 // the end of that stream. A push session has no stream to read, once what a pull
-// pairing of its number before it left is read.
+// pairing of it before left is read.
 func (s *Server) handlePull(w http.ResponseWriter, r *http.Request) {
-	address := r.PathValue("address")
+	ref := r.PathValue("session")
 	var req pullRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
 		apiError(w, r, http.StatusBadRequest, "", err.Error(), nil)
@@ -1151,16 +1217,19 @@ func (s *Server) handlePull(w http.ResponseWriter, r *http.Request) {
 		wait = min(max(time.Duration(*req.Wait*float64(time.Second)), 0), STREAM_WAIT)
 	}
 
+	key, session, ok := s.streamOf(w, r)
+	if !ok {
+		return
+	}
 	stream := s.manager.stream
-	session := s.manager.Get(address)
 	pulls := false
 	if session != nil {
 		_, pulls = session.receiver.(*Stream)
 	}
 	if !pulls {
-		// No session of the number pulls: one that did, logged out or paired again to
-		// push, is still read for what it owes, and then the address is what it is now.
-		holds, err := stream.Holds(r.Context(), address)
+		// The session does not pull: one that did, logged out or paired again to
+		// push, is still read for what it owes, and then the session is what it is now.
+		holds, err := stream.Holds(r.Context(), key)
 		if err != nil {
 			apiError(w, r, http.StatusInternalServerError, "", err.Error(), nil)
 			return
@@ -1170,15 +1239,15 @@ func (s *Server) handlePull(w http.ResponseWriter, r *http.Request) {
 			// Nothing lands in a stream no session feeds: there is nothing to wait for.
 			wait = 0
 		case session != nil:
-			apiError(w, r, http.StatusConflict, "push_session", "session "+address+" delivers by push: its traffic is posted, not kept", nil)
+			apiError(w, r, http.StatusConflict, "push_session", "session "+ref+" delivers by push: its traffic is posted, not kept", nil)
 			return
 		default:
-			apiError(w, r, http.StatusNotFound, "unknown_session", "unknown session "+address, nil)
+			apiError(w, r, http.StatusNotFound, "unknown_session", "unknown session "+ref, nil)
 			return
 		}
 	}
 
-	items, err := stream.Read(r.Context(), address, after, limit, wait)
+	items, err := stream.Read(r.Context(), key, after, limit, wait)
 	if err != nil {
 		apiError(w, r, http.StatusInternalServerError, "", err.Error(), nil)
 		return
@@ -1196,7 +1265,11 @@ func (s *Server) handlePull(w http.ResponseWriter, r *http.Request) {
 // part (or a profile's picture) carries. It is there until that item is
 // acknowledged; after, a 404.
 func (s *Server) handleMedium(w http.ResponseWriter, r *http.Request) {
-	medium, err := s.manager.stream.Medium(r.Context(), r.PathValue("address"), r.PathValue("id"))
+	key, _, ok := s.streamOf(w, r)
+	if !ok {
+		return
+	}
+	medium, err := s.manager.stream.Medium(r.Context(), key, r.PathValue("id"))
 	if err != nil {
 		apiError(w, r, http.StatusInternalServerError, "", err.Error(), nil)
 		return
@@ -1212,13 +1285,29 @@ func (s *Server) handleMedium(w http.ResponseWriter, r *http.Request) {
 	http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(medium.Data))
 }
 
+// handleSessionStatus answers a session in contract 2's shape, which carries
+// contract 1's fields too, by either name.
 func (s *Server) handleSessionStatus(w http.ResponseWriter, r *http.Request) {
-	status := s.manager.Status(r.PathValue("address"))
-	if status == nil {
+	session, ok := s.session(w, r, r.PathValue("session"))
+	if !ok {
+		return
+	}
+	if session == nil {
 		apiError(w, r, http.StatusNotFound, "unknown_session", "unknown session", nil)
 		return
 	}
-	writeJSON(w, status)
+	writeJSON(w, session.status())
+}
+
+// handleSessions answers every session the bridge holds, or the owner's.
+func (s *Server) handleSessions(w http.ResponseWriter, r *http.Request) {
+	contract2Route(r)
+	sessions := s.manager.Sessions(r.URL.Query().Get("owner"))
+	answer := make([]SessionStatus, len(sessions))
+	for i, session := range sessions {
+		answer[i] = session.status()
+	}
+	writeJSON(w, map[string]any{"sessions": answer})
 }
 
 // handleProfile answers what WhatsApp shows of a number before anyone writes
@@ -1228,7 +1317,10 @@ func (s *Server) handleSessionStatus(w http.ResponseWriter, r *http.Request) {
 // stranger's answer may carry no name. It reads the number's profile afresh
 // (profiles.go), answered as `profile` and posted on the contacts feed.
 func (s *Server) handleProfile(w http.ResponseWriter, r *http.Request) {
-	session := s.manager.Get(r.PathValue("address"))
+	session, ok := s.session(w, r, r.PathValue("address"))
+	if !ok {
+		return
+	}
 	if session == nil {
 		apiError(w, r, http.StatusNotFound, "unknown_session", "unknown session", nil)
 		return
@@ -1301,7 +1393,10 @@ func (s *Server) handleProfile(w http.ResponseWriter, r *http.Request) {
 // bridge emits is in, so a caller can write to it. One person saved under
 // both keys is one entry.
 func (s *Server) handleContacts(w http.ResponseWriter, r *http.Request) {
-	session := s.manager.Get(r.PathValue("address"))
+	session, ok := s.session(w, r, r.PathValue("address"))
+	if !ok {
+		return
+	}
 	if session == nil {
 		apiError(w, r, http.StatusNotFound, "unknown_session", "unknown session", nil)
 		return
@@ -1416,13 +1511,20 @@ func digitsOf(query string) string {
 // query that names nobody in particular is meant to come back short.
 const contactLimit = 25
 
+// handleLogout logs a session out, by either name; a session the bridge does
+// not hold (WhatsApp logged it out already, or it never paired) is a 404.
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
-	if err := s.manager.Logout(r.Context(), r.PathValue("address")); err != nil {
-		status, code := http.StatusInternalServerError, ""
-		if errors.Is(err, errUnknownSession) {
-			status, code = http.StatusNotFound, "unknown_session"
-		}
-		apiError(w, r, status, code, err.Error(), nil)
+	ref := r.PathValue("session")
+	session, ok := s.session(w, r, ref)
+	if !ok {
+		return
+	}
+	if session == nil {
+		apiError(w, r, http.StatusNotFound, "unknown_session", "unknown session "+ref, nil)
+		return
+	}
+	if err := s.manager.Logout(r.Context(), session); err != nil {
+		apiError(w, r, http.StatusInternalServerError, "", err.Error(), nil)
 		return
 	}
 	writeJSON(w, map[string]any{})

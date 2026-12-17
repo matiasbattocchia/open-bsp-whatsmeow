@@ -31,6 +31,11 @@ lifecycle word, its body what push would have posted; a medium's `uri` is a URL
 the consumer fetches from the bridge with its bearer, there until the item
 naming it is read. Everything below holds the same either way.
 
+Every batch carries `session`, the session it is of as `<address>@<owner>`,
+and every word `session` and `owner` beside `organization_id` and `address`:
+two owners may pair one number, each a session of its own (API.md). OpenBSP
+and liquen pass over both.
+
 ## Two kinds: content and room lines
 
 **Content** is something someone says in the chat. It has an author, its own
@@ -190,10 +195,10 @@ What the bridge takes from these events and does not send:
 
 | Word | Bridge | OpenBSP | liquen |
 |---|---|---|---|
-| `connected` on pairing, also of a number the bridge held, whose old session it replaces | sends | used: the account connected | used: `connected` |
+| `connected` on pairing, also of a number its owner held, whose old session it replaces | sends | used: the account connected | used: `connected` |
 | `connected` on a reconnect (no `device_jid`) | sends | used: lifts a `replaced` or `outdated` issue, nothing else, and not while another organization has the number connected | used: `connected` |
 | `disconnected` | sends | ignored: whatsmeow reconnects by itself | used: `unavailable` |
-| `logged_out`, also to a replaced session's consumer when it is not the new pairing's, before that pairing's `connected` | sends | used: disconnected, with an issue | used: `signed_out` |
+| `logged_out`, also to the consumer of a session its owner paired again to deliver elsewhere (`cause: "replaced"`), before that pairing's `connected` | sends | used: disconnected, with an issue | used: `signed_out` |
 | `temporary_ban` | sends | used: disconnected, with an issue | used: `suspended` |
 | `replaced` (`StreamReplaced`), two minutes later, unless the process ended or reconnected | sends | used: disconnected, with the issue `replaced` | used: `unavailable` |
 | `client_outdated` (`ClientOutdated`), once a process | sends | used: disconnected, with the issue `outdated` | used: `failing` |
