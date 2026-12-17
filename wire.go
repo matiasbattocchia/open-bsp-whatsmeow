@@ -1,0 +1,39 @@
+package main
+
+import (
+	"context"
+
+	"go.mau.fi/whatsmeow"
+	"go.mau.fi/whatsmeow/proto/waE2E"
+	"go.mau.fi/whatsmeow/types"
+)
+
+// waWire is what the read family and the dispatch ask of WhatsApp: the session's
+// own client answers it, and a test answers in its place (Manager.wire).
+type waWire interface {
+	IsConnected() bool
+	IsOnWhatsApp(ctx context.Context, phones []string) ([]types.IsOnWhatsAppResponse, error)
+	GetGroupInfo(ctx context.Context, jid types.JID) (*types.GroupInfo, error)
+	GetProfilePictureInfo(ctx context.Context, jid types.JID, params *whatsmeow.GetProfilePictureParams) (*types.ProfilePictureInfo, error)
+	SendMessage(ctx context.Context, to types.JID, message *waE2E.Message, extra ...whatsmeow.SendRequestExtra) (whatsmeow.SendResponse, error)
+}
+
+// askOnWhatsApp is IsOnWhatsApp over the session's wire, within the account's
+// limit for people (limits.go): a call that asks it nothing passes no limit.
+func (m *Manager) askOnWhatsApp(session *Session) func(context.Context, []string) ([]types.IsOnWhatsAppResponse, error) {
+	return func(ctx context.Context, phones []string) (found []types.IsOnWhatsAppResponse, err error) {
+		err = m.limited(ctx, session, familyPeople, 0, func() (err error) {
+			found, err = m.wireOf(session).IsOnWhatsApp(ctx, phones)
+			return err
+		})
+		return found, err
+	}
+}
+
+// wireOf is the session's way to WhatsApp.
+func (m *Manager) wireOf(session *Session) waWire {
+	if m.wire != nil {
+		return m.wire(session)
+	}
+	return session.Client
+}

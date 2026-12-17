@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
 	waLog "go.mau.fi/whatsmeow/util/log"
@@ -250,6 +251,32 @@ func TestWithNoRuleNothingIsRefused(t *testing.T) {
 		if revision, ok := answer["filter_revision"]; !ok || revision != nil {
 			t.Errorf("%s %s echoes filter_revision %v (present %v), want null", call.method, call.path, revision, ok)
 		}
+	}
+}
+
+// A rate limit on contract 1's routes is the 503 v0.3.0 answered when WhatsApp
+// throttled it, in plain text: OpenBSP's dispatcher retries a 503 and reads any
+// 4xx, 429 among them, as for good. Retry-After rides along, which it ignores.
+func TestARateLimitOnContract1IsStillAPlainText503(t *testing.T) {
+	wire := &fakeWire{onWhatsApp: func([]string) ([]types.IsOnWhatsAppResponse, error) {
+		return nil, whatsmeow.ErrIQRateOverLimit
+	}}
+	m, session, server, clock := readServer(t, wire)
+	m.limits.reserve(session.Address, familyPeople, PROFILE_BATCH)
+	clock.advance(3 * time.Second)
+
+	resp, data := contractCall(t, server, http.MethodGet, "/profiles/"+session.Address+"/5491166660200", "", "")
+	if resp.StatusCode != http.StatusServiceUnavailable || resp.Header.Get("Content-Type") != "text/plain; charset=utf-8" ||
+		string(data) != "rate limited on people, retry in 7s\n" || resp.Header.Get("Retry-After") != "7" {
+		t.Errorf("a read past the budget: %d %q %q", resp.StatusCode, resp.Header.Get("Content-Type"), data)
+	}
+
+	// WhatsApp's own flood, past what the bridge sits out
+	clock.advance(time.Minute)
+	resp, data = contractCall(t, server, http.MethodGet, "/profiles/"+session.Address+"/5491166660200", "", "")
+	if resp.StatusCode != http.StatusServiceUnavailable || resp.Header.Get("Content-Type") != "text/plain; charset=utf-8" ||
+		!strings.HasPrefix(string(data), "rate limited on people, retry in 10s") {
+		t.Errorf("a read WhatsApp floods: %d %q %q", resp.StatusCode, resp.Header.Get("Content-Type"), data)
 	}
 }
 

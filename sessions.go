@@ -304,6 +304,11 @@ type Manager struct {
 	fetchPicture func(context.Context, *Session, types.JID) ([]byte, string, error)
 	profileTick  time.Duration
 
+	// What each account may still ask WhatsApp (limits.go), and how a read or a
+	// dispatch reaches it, nil the session's own client (wire.go).
+	limits limits
+	wire   func(*Session) waWire
+
 	// How a pending pairing reaches WhatsApp and answers its first state, nil
 	// dialPairing: the session's own client.
 	dial func(ctx context.Context, pending *PendingSession, phoneNumber string) (*PairingState, error)

@@ -173,8 +173,13 @@ func (m *Manager) readProfiles(session *Session) {
 }
 
 // readWaiting reads one batch of the people waiting: those the account never
-// read, and those it did and WhatsApp said changed.
+// read, and those it did and WhatsApp said changed. While WhatsApp floods the
+// account's reads of people (limits.go) it reads nobody, and a flood it meets
+// starts one, which is no failed try of the people it was reading.
 func (m *Manager) readWaiting(session *Session) {
+	if m.limits.flooded(session.Address, familyPeople) > 0 {
+		return
+	}
 	queue := &session.profiles
 	queue.mu.Lock()
 	n := min(PROFILE_BATCH, len(queue.waiting))
@@ -199,15 +204,26 @@ func (m *Manager) readWaiting(session *Session) {
 	if len(due) == 0 {
 		return
 	}
-	if _, err := m.postProfiles(ctx, session, due); err != nil {
-		m.log.Warnf("Read %d profile(s) for %s failed: %v", len(due), session.Address, err)
-		queue.mu.Lock()
-		for _, person := range due {
-			if queue.tries[person.address]++; queue.tries[person.address] < PROFILE_TRIES {
-				queue.waiting = append(queue.waiting, person)
-			}
+	_, err := m.postProfiles(ctx, session, due)
+	if err == nil {
+		m.limits.cleared(session.Address, familyPeople)
+		return
+	}
+	m.log.Warnf("Read %d profile(s) for %s failed: %v", len(due), session.Address, err)
+	flood := isFlood(err)
+	if flood {
+		m.limits.flood(session.Address, familyPeople)
+	}
+	queue.mu.Lock()
+	defer queue.mu.Unlock()
+	for _, person := range due {
+		if flood {
+			queue.waiting = append(queue.waiting, person)
+			continue
 		}
-		queue.mu.Unlock()
+		if queue.tries[person.address]++; queue.tries[person.address] < PROFILE_TRIES {
+			queue.waiting = append(queue.waiting, person)
+		}
 	}
 }
 
@@ -381,9 +397,15 @@ func fetchPicture(ctx context.Context, session *Session, jid types.JID) ([]byte,
 		}
 		return nil, "", err
 	}
+	return downloadPicture(ctx, info.URL)
+}
+
+// downloadPicture fetches a picture's bytes off the link WhatsApp answered for
+// it, and their type.
+func downloadPicture(ctx context.Context, link string) ([]byte, string, error) {
 	ctx, cancel := context.WithTimeout(ctx, PICTURE_TIMEOUT)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, info.URL, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, link, nil)
 	if err != nil {
 		return nil, "", err
 	}

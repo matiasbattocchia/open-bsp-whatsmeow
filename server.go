@@ -55,6 +55,7 @@ func (s *Server) routes() http.Handler {
 	session.HandleFunc("GET /sessions/{session}/media/{id}", s.auth(s.handleMedium))
 	session.HandleFunc("GET /sessions/{session}/filter", s.auth(s.handleFilter))
 	session.HandleFunc("PUT /sessions/{session}/filter", s.auth(s.handleWriteFilter))
+	s.readRoutes(session)
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /capabilities", s.auth(s.handleCapabilities))
@@ -1033,16 +1034,26 @@ func dispatchChatJID(req dispatchRequest) (types.JID, error) {
 // written one, so each number is asked once. Groups and LID chats are
 // WhatsApp's own addresses and pass.
 func resolveChat(ctx context.Context, session *Session, chat types.JID) (types.JID, bool, error) {
+	return resolveChatBy(ctx, session, chat, session.Client.IsOnWhatsApp)
+}
+
+// resolveChatBy is resolveChat asking WhatsApp through ask.
+func resolveChatBy(
+	ctx context.Context, session *Session, chat types.JID,
+	ask func(context.Context, []string) ([]types.IsOnWhatsAppResponse, error),
+) (types.JID, bool, error) {
 	if chat.Server != types.DefaultUserServer {
 		return chat, true, nil
 	}
 	if named, ok := session.spellings.Load(chat.User); ok {
 		return named.(types.JID), true, nil
 	}
-	if lid, err := session.Client.Store.LIDs.GetLIDForPN(ctx, chat); err == nil && !lid.IsEmpty() {
-		return chat, true, nil
+	if session.Client != nil {
+		if lid, err := session.Client.Store.LIDs.GetLIDForPN(ctx, chat); err == nil && !lid.IsEmpty() {
+			return chat, true, nil
+		}
 	}
-	found, err := session.Client.IsOnWhatsApp(ctx, []string{"+" + chat.User})
+	found, err := ask(ctx, []string{"+" + chat.User})
 	if err != nil {
 		return chat, false, err
 	}
@@ -1414,13 +1425,21 @@ func (s *Server) handleProfile(w http.ResponseWriter, r *http.Request) {
 		apiError(w, r, http.StatusUnprocessableEntity, "", fmt.Sprintf("%q is not a phone number: digits only", peer), nil)
 		return
 	}
-	if !session.Client.IsConnected() {
+	wire := s.manager.wireOf(session)
+	if !wire.IsConnected() {
 		apiError(w, r, http.StatusServiceUnavailable, "not_connected", "session not connected", nil)
 		return
 	}
-	found, err := session.Client.IsOnWhatsApp(r.Context(), []string{"+" + peer})
+	// a read of a profile, within the account's limit for them (limits.go)
+	var found []types.IsOnWhatsAppResponse
+	err := s.manager.limited(r.Context(), session, familyPeople, 1, func() (err error) {
+		found, err = wire.IsOnWhatsApp(r.Context(), []string{"+" + peer})
+		return err
+	})
 	if err != nil {
-		sendError(w, r, err)
+		if !limitedAnswer(w, r, err) {
+			sendError(w, r, err)
+		}
 		return
 	}
 	if len(found) == 0 || !found[0].IsIn {
@@ -1431,7 +1450,7 @@ func (s *Server) handleProfile(w http.ResponseWriter, r *http.Request) {
 	if verified := found[0].VerifiedName; verified != nil && verified.Details != nil {
 		name = strings.TrimSpace(verified.Details.GetVerifiedName())
 	}
-	if name == "" && session.Client.Store.Contacts != nil {
+	if name == "" && session.Client != nil && session.Client.Store.Contacts != nil {
 		for _, jid := range []types.JID{found[0].JID, types.NewJID(peer, types.DefaultUserServer)} {
 			if contact, err := session.Client.Store.Contacts.GetContact(r.Context(), jid.ToNonAD()); err == nil {
 				if name = wireName(contact); name != "" {
@@ -1490,14 +1509,30 @@ func (s *Server) handleContacts(w http.ResponseWriter, r *http.Request) {
 		apiError(w, r, http.StatusUnprocessableEntity, "", "a contact lookup needs a query", nil)
 		return
 	}
-	if session.Client == nil || session.Client.Store == nil || session.Client.Store.Contacts == nil {
-		apiError(w, r, http.StatusServiceUnavailable, "", "session keeps no address book", nil)
+	found, err := lookupContacts(r.Context(), session, query)
+	if errors.Is(err, errNoAddressBook) {
+		apiError(w, r, http.StatusServiceUnavailable, "", err.Error(), nil)
 		return
 	}
-	book, err := session.Client.Store.Contacts.GetAllContacts(r.Context())
 	if err != nil {
 		apiError(w, r, http.StatusInternalServerError, "", err.Error(), nil)
 		return
+	}
+	writeJSON(w, map[string]any{"contacts": found})
+}
+
+// errNoAddressBook is a session whose client keeps no address book.
+var errNoAddressBook = errors.New("session keeps no address book")
+
+// lookupContacts answers the address book's entries a query matches, by
+// handleContacts's rule, at most contactLimit of them, ordered by name.
+func lookupContacts(ctx context.Context, session *Session, query string) ([]WebhookContact, error) {
+	if session.Client == nil || session.Client.Store == nil || session.Client.Store.Contacts == nil {
+		return nil, errNoAddressBook
+	}
+	book, err := session.Client.Store.Contacts.GetAllContacts(ctx)
+	if err != nil {
+		return nil, err
 	}
 	digits := digitsOf(query)
 	words := nameWords(query)
@@ -1531,7 +1566,7 @@ func (s *Server) handleContacts(w http.ResponseWriter, r *http.Request) {
 		}
 		return found[i].Address < found[j].Address
 	})
-	writeJSON(w, map[string]any{"contacts": found[:min(len(found), contactLimit)]})
+	return found[:min(len(found), contactLimit)], nil
 }
 
 // nameOf reads the name back off an entry the lookup just built.
