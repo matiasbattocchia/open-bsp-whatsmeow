@@ -99,6 +99,14 @@ services:
 
 ## HTTP API (server-to-server only, bearer `BRIDGE_TOKEN`)
 
+The bridge's HTTP API is [API.md](API.md), bridge contract 2, which it shares
+with open-bsp-gotd, its Telegram twin: sessions keyed by owner and number, the
+stream filter, `chat_seen`, the read family, gaps, idempotent sends and the
+capabilities that say where the two platforms differ. v0.4.0 is built to serve
+it. v0.3.0 serves contract 1, the routes below, which contract 2 keeps
+unchanged for a consumer that does not send `Bridge-Contract: 2`. What follows
+is what is WhatsApp's own in them.
+
 - `POST /dispatch` — called by `whatsapp-web-dispatcher`;
   `{type: "message"|"status", record, media_url?}` → `{external_id, status,
   conversation_address?}`. 4xx = permanent failure, 5xx = transient (retried
@@ -131,14 +139,11 @@ services:
   hears the ask at pairing only; a session a restart brings back posts
   whatever history still comes.
   Pairing a number the bridge already holds replaces that session once the
-  new device is paired: the old device is logged out, so the phone lists the
-  new one alone, and nothing it still hears is posted. What the bridge keeps
-  for the account goes, as at a logout, and what the old session owes stays:
-  its outbox's batches go to its own receiver, and a pull session's unread
-  stream is the number's, read on before the new pairing's `connected`. Its
-  consumer hears `logged_out` first when it is not the new pairing's (another
-  organization, `delivery` or `webhook_url`); the same consumer hears only
-  `connected`, with the new `device_jid`.
+  new device is paired, as [API.md](API.md#pairing-a-number-again) says; what
+  the bridge keeps for the account goes, as at a logout, and the old
+  session's outbox batches still go to its own receiver. Until sessions are
+  keyed by owner and number (v0.4.0), a pairing by another organization
+  replaces it too, and its consumer hears `logged_out`.
 - `GET /sessions/pending/{session_id}` — poll during pairing (QR codes
   rotate ~20s): `{session_id, status: pending|paired|error, qr_code?,
   pairing_code?, address?, error?}`.
@@ -198,47 +203,22 @@ sandbox) pairs with `delivery: "pull"` and reads its session instead of being
 posted to. Everything a push session posts is kept for it, in the bridge's
 database beside the outbox: one stream per session, in the order it happened —
 webhook batches, the media they name, profile pictures, session events.
+`type: "batch"`'s `body` is what `POST /whatsapp-web-webhook` carries;
+`type: "event"`'s is what `POST /whatsapp-web-management/sessions/events`
+carries.
 
-- `POST /sessions/{address}/pull` — `{after?, wait?, limit?}` →
-  `{items: [{cursor, type, body}], cursor}`.
-  - `after` is the `cursor` the last read answered: everything through it is
-    acknowledged and leaves the bridge, its media too. Absent or `""`,
-    nothing is, and the read starts at the oldest item still owed. A cursor is
-    opaque: send back what was answered.
-  - Items come oldest first, at most `limit` (default 20, at most 100).
-    `type: "batch"`'s `body` is what `POST /whatsapp-web-webhook` carries;
-    `type: "event"`'s is what `POST /whatsapp-web-management/sessions/events`
-    carries. An item's `cursor` acknowledges through it; the answer's `cursor`
-    is the last item's, or `after` when none came, and is the next `after`.
-  - With nothing owed the read waits up to `wait` seconds (absent ⇒ 30, the
-    most; `0` answers at once), and answers as soon as an item lands.
-  - At least once: an item leaves only when a later read's `after` passes it,
-    so a consumer that dies before keeping its cursor reads the item again, and
-    a bridge restart loses nothing.
-  - Session events ride among the batches, so `logged_out` comes after the
-    last batch before it. A session the bridge no longer holds is read until
-    it owes nothing, then answers 404, as an address it never held does. A push
-    session's address answers 409, once what a pull pairing of the number
-    before it left is read. A number paired again keeps its stream: a consumer
-    reads on from its cursor, through what the old session left, into the new
-    one's.
-- A file part's `uri`, and a profile's `picture`, is `media/<id>`: a URL
-  relative to the one the consumer pulls from, which resolves to
-  `GET /sessions/{address}/media/<id>`, read with the same bearer. The bytes
-  are there until the item naming them is acknowledged; then 404. A medium
-  over 50 MB is a `media_placeholder` with the reason. A picture goes with the
-  profile that carries it, so a pull session's profile carries its picture
-  every time, where a push session's reuses what the receiver kept.
+How the stream is read and acknowledged (`POST /sessions/{address}/pull`), and
+how a medium's `uri` resolves (`GET /sessions/{address}/media/<id>`), is
+[API.md](API.md#pull)'s Pull and Media. What is WhatsApp's own:
+
+- A medium over 50 MB is a `media_placeholder` with the reason. A picture goes
+  with the profile that carries it, so a pull session's profile carries its
+  picture every time, where a push session's reuses what the receiver kept.
 - An item unread for 12 hours is dropped and logged, as a push session's
   undelivered batch is.
 - Pairing, `/dispatch` and the rest are the same for either delivery; a pull
   session's `media_url` must be absolute, having no receiver to resolve a
   relative one against.
-
-Nothing in the reading assumes the bridge behind it: a consumer resolves `uri`
-against the URL it pulled from (an absolute one stands as it is) and holds
-cursors as opaque strings, so another server can answer the same reads from
-its own store.
 
 ## Status / TODO (v0)
 
