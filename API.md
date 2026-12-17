@@ -540,7 +540,7 @@ writes a rule that names it. That changes no stored rule and no revision.
 | Room line | its chat |
 | Call | the group, or the caller's direct chat |
 | A message through a broadcast list (WhatsApp) | the author's direct chat |
-| Contacts feed: a name, a profile | the chat the person was met in; the account's own profile always passes |
+| Contacts feed: a name, a profile | the chat the person was met in, unless their direct chat is on `ignore`; the account's own profile always passes |
 | History | each conversation, by its chat |
 
 ### At intake

@@ -198,9 +198,12 @@ func (m *Manager) readProfiles(session *Session) {
 }
 
 // readWaiting reads one batch of the people waiting: those the account never
-// read, and those it did and WhatsApp said changed. While WhatsApp floods the
-// account's reads of people (limits.go) it reads nobody, and a flood it meets
-// starts one, which is no failed try of the people it was reading.
+// read, and those it did and WhatsApp said changed, each judged again as it
+// leaves the line, since the rule may have changed while they waited: one the
+// rule no longer admits on the contacts feed is not read, and one it cannot judge
+// yet waits again. While WhatsApp floods the account's reads of people
+// (limits.go) it reads nobody, and a flood it meets starts one, which is no
+// failed try of the people it was reading.
 func (m *Manager) readWaiting(session *Session) {
 	if m.limits.flooded(session.Address, familyPeople) > 0 {
 		return
@@ -217,7 +220,16 @@ func (m *Manager) readWaiting(session *Session) {
 
 	ctx := context.Background()
 	due := batch[:0]
+	var unjudged []queuedPerson
 	for _, person := range batch {
+		admitted, err := m.admitsPerson(session, person.jid, types.JID{})
+		if err != nil {
+			unjudged = append(unjudged, person)
+			continue
+		}
+		if !admitted {
+			continue
+		}
 		read, err := m.store.ProfileRead(ctx, session.key().String(), person.address)
 		if err != nil {
 			m.log.Errorf("Check profile of %s failed: %v", person.address, err)
@@ -225,6 +237,12 @@ func (m *Manager) readWaiting(session *Session) {
 		if read == person.again {
 			due = append(due, person)
 		}
+	}
+	if len(unjudged) > 0 {
+		m.log.Warnf("%d profile(s) for %s wait until the rule reads", len(unjudged), session.Address)
+		queue.mu.Lock()
+		queue.waiting = append(queue.waiting, unjudged...)
+		queue.mu.Unlock()
 	}
 	if len(due) == 0 {
 		return

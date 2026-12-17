@@ -309,10 +309,11 @@ func messageChat(source types.MessageSource) (chat, alt types.JID) {
 }
 
 // admitsPerson judges a person's line on the contacts feed, a name or a profile,
-// by the chat the person was met in (API.md): somebody the account met in a chat
-// the rule admitted, in this process or read since, passes; anybody else passes as
-// the direct chat with them does. The account's own profile is no line of the
-// feed: it is the profile word, which always passes.
+// by the chat the person was met in (API.md): somebody whose direct chat is on
+// ignore never passes; else somebody the account met in a chat the rule admitted,
+// in this process or read since, passes, and anybody else passes as the direct
+// chat with them does. The account's own profile is no line of the feed: it is
+// the profile word, which always passes.
 func (m *Manager) admitsPerson(session *Session, jid, alt types.JID) (bool, error) {
 	rule, err := m.store.Filter(context.Background(), session.key().String())
 	if err != nil {
@@ -321,15 +322,17 @@ func (m *Manager) admitsPerson(session *Session, jid, alt types.JID) (bool, erro
 	if rule == nil {
 		return true, nil
 	}
-	address := canonicalUser(session, jid.ToNonAD(), alt)
-	if session.profiles.metHere(address) {
+	verdict, err := m.judgeChat(session, jid.ToNonAD(), alt, lineTraffic)
+	switch {
+	case err != nil:
+		return false, fmt.Errorf("%w: %w", errUnjudged, err)
+	case verdict == refuseIgnored:
+		return false, nil
+	case verdict.admits():
 		return true, nil
 	}
-	verdict, err := m.judgeChat(session, jid.ToNonAD(), alt, lineTraffic)
-	if err != nil {
-		return false, fmt.Errorf("%w: %w", errUnjudged, err)
-	}
-	if verdict.admits() {
+	address := canonicalUser(session, jid.ToNonAD(), alt)
+	if session.profiles.metHere(address) {
 		return true, nil
 	}
 	read, err := m.store.ProfileRead(context.Background(), session.key().String(), address)

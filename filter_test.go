@@ -651,6 +651,48 @@ func TestAPictureChangeOfSomebodyMetOnlyInARefusedChatQueuesNoRead(t *testing.T)
 	}
 }
 
+// A person whose direct chat the rule puts on ignore passes the contacts feed no
+// more, however the account knows them: queued for a read before the ignore, they
+// are not read when the line reaches them, and read before, their picture
+// changing queues no read. Catches a person met or read before passing ahead of
+// ignore.
+func TestAnIgnoredPersonsProfileIsNotRead(t *testing.T) {
+	m, session, _ := judgedHarness(t, `{"revision": "a", "mode": "all"}`)
+	key := session.key().String()
+	var (
+		mu    sync.Mutex
+		asked []types.JID
+	)
+	m.userInfo = func(_ context.Context, _ *Session, jids []types.JID) (map[types.JID]types.UserInfo, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		asked = append(asked, jids...)
+		return map[types.JID]types.UserInfo{}, nil
+	}
+
+	handled(t, m, session, messageFrom(bobJID, "D1", &waE2E.Message{Conversation: proto.String("hola")}))
+	if err := m.store.SaveFilter(context.Background(), key,
+		ruleOf(t, `{"revision": "b", "mode": "all", "ignore": ["`+bobJID.User+`"]}`), nil); err != nil {
+		t.Fatal(err)
+	}
+	m.readWaiting(session)
+	mu.Lock()
+	if len(asked) != 0 {
+		t.Errorf("Bob, queued before the ignore, was read after it: %v", asked)
+	}
+	mu.Unlock()
+
+	if err := m.store.SaveProfileRead(context.Background(), key, bobJID.User, roomAt, "", ""); err != nil {
+		t.Fatal(err)
+	}
+	handled(t, m, session, &events.Picture{JID: bobJID, Timestamp: roomAt})
+	session.profiles.mu.Lock()
+	defer session.profiles.mu.Unlock()
+	if len(session.profiles.waiting) != 0 {
+		t.Errorf("Bob's picture changing queued %+v, his chat ignored", session.profiles.waiting)
+	}
+}
+
 // A rule kept that does not read holds intake back without counting a try: the
 // message is reported unhandled for as long as it does not read, however often
 // it comes back, and is written once it does. Catches an unreadable rule counted
