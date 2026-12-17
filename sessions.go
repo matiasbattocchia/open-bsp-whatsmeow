@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	mathrand "math/rand/v2"
 	"slices"
 	"strings"
 	"sync"
@@ -344,6 +345,42 @@ type Manager struct {
 	// how often a locked session's keys are tried, zero KEYS_RETRY (devices.go).
 	connect   func(*Session) error
 	keysRetry time.Duration
+	// How long a session resumed at start waits before it is dialled, nil a draw
+	// under START_JITTER (startJitter).
+	jitter func() time.Duration
+}
+
+// START_JITTER bounds the wait before each session a start resumes is dialled:
+// a few seconds drawn at random for each, so a restart does not dial WhatsApp
+// for every session at once.
+const START_JITTER = 5 * time.Second
+
+func (m *Manager) startJitter() time.Duration {
+	if m.jitter != nil {
+		return m.jitter()
+	}
+	return mathrand.N(START_JITTER)
+}
+
+// dialResumed dials a session a start resumed, once its jitter has passed: at
+// once when it has none, else in the background, so the start does not wait,
+// and only if the session is still held then and unlocked.
+func (m *Manager) dialResumed(session *Session) {
+	dial := func() {
+		if err := m.connectSession(session); err != nil {
+			m.log.Errorf("Connect %s failed: %v", session.Address, err)
+		}
+	}
+	wait := m.startJitter()
+	if wait <= 0 {
+		dial()
+		return
+	}
+	time.AfterFunc(wait, func() {
+		if m.holds(session) && !session.locked.Load() {
+			dial()
+		}
+	})
 }
 
 func NewManager(st *Store, openbsp *OpenBSP, log waLog.Logger) *Manager {
@@ -366,7 +403,8 @@ func randomID() string {
 }
 
 // Start resumes the outbox, then connects every device already present in the
-// session store — what an earlier process still owes goes out before anything new,
+// session store, each after its own few seconds of jitter (dialResumed) — what an
+// earlier process still owes goes out before anything new,
 // the offline queue it held mid-drain included. The streams need no resuming: their
 // consumers read them, and a restart only drops what is past its window. The history
 // syncs it kept are imported once each session connects, and the history requests
@@ -412,9 +450,7 @@ func (m *Manager) Start(ctx context.Context) error {
 		if !open {
 			continue // locked: never dialled without its keys
 		}
-		if err := m.connectSession(session); err != nil {
-			m.log.Errorf("Connect %s failed: %v", mapping.Address, err)
-		}
+		m.dialResumed(session)
 	}
 
 	if err := m.endRequestsLeft(ctx); err != nil {
@@ -668,6 +704,7 @@ type PendingSession struct {
 	qrCode      string
 	pairingCode string
 	status      string // pending | paired | error
+	reason      string // why it failed: pairTimeout, pairPhoneInvalid, …
 	errMessage  string
 	createdAt   time.Time
 	// Paired, it took the place of a session its owner held for the number.
@@ -675,6 +712,44 @@ type PendingSession struct {
 }
 
 const pendingTTL = 10 * time.Minute
+
+// Why a pairing failed, the reason its error state carries (API.md, When pairing
+// fails), WhatsApp's own words beside it in error.
+const (
+	pairTimeout      = "timeout"       // 10 minutes passed, or WhatsApp closed the pairing
+	pairPhoneInvalid = "phone_invalid" // a number WhatsApp will not pair by
+	pairBanned       = "banned"        // WhatsApp bars the number
+	pairRejected     = "rejected"      // anything else WhatsApp refused
+)
+
+// fail ends the pairing in error, for reason, unless it already ended: answers
+// whether it did.
+func (p *PendingSession) fail(reason, message string) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.status != "pending" {
+		return false
+	}
+	p.status, p.reason, p.errMessage = "error", reason, message
+	return true
+}
+
+// phoneReason is why WhatsApp would not pair by a number: one it cannot be, or
+// anything else it refused.
+func phoneReason(err error) string {
+	if errors.Is(err, whatsmeow.ErrPhoneNumberTooShort) || errors.Is(err, whatsmeow.ErrPhoneNumberIsNotInternational) {
+		return pairPhoneInvalid
+	}
+	return pairRejected
+}
+
+// failedPhone ends a pairing by phone WhatsApp would not start, answering its
+// state, which says why, and the error contract 1 answers with.
+func failedPhone(pending *PendingSession, err error) (*PairingState, error) {
+	err = fmt.Errorf("pair phone: %w", err)
+	pending.fail(phoneReason(err), err.Error())
+	return pending.state(), err
+}
 
 // PairingState is the poll response relayed by whatsapp-web-management.
 // Pairing is contract 2's name for the id, SessionID contract 1's.
@@ -689,7 +764,9 @@ type PairingState struct {
 	Address  string `json:"address,omitempty"`
 	Session  string `json:"session,omitempty"`
 	Replaced *bool  `json:"replaced,omitempty"`
-	Error    string `json:"error,omitempty"`
+	// Set on error: why, as API.md's table says it, and WhatsApp's own words.
+	Reason string `json:"reason,omitempty"`
+	Error  string `json:"error,omitempty"`
 }
 
 func (p *PendingSession) state() *PairingState {
@@ -702,6 +779,9 @@ func (p *PendingSession) state() *PairingState {
 		if p.errMessage == "" {
 			p.errMessage = "pairing timed out"
 		}
+		if p.reason == "" {
+			p.reason = pairTimeout
+		}
 	}
 
 	state := &PairingState{
@@ -712,6 +792,9 @@ func (p *PendingSession) state() *PairingState {
 		PairingCode: p.pairingCode,
 		Address:     p.Session.Address,
 		Error:       p.errMessage,
+	}
+	if status == "error" {
+		state.Reason = p.reason
 	}
 	if status == "paired" {
 		replaced := p.replaced
@@ -778,7 +861,9 @@ func (m *Manager) CreateSession(
 }
 
 // dialPairing connects a pending pairing's client to WhatsApp and answers its
-// first state: the first QR code, or the code to type on the phone.
+// first state: the first QR code, or the code to type on the phone. A pairing
+// that fails before either answers its error state, which says why, beside the
+// error; one the bridge could not start answers no state.
 func dialPairing(ctx context.Context, pending *PendingSession, phoneNumber string) (*PairingState, error) {
 	session := pending.Session
 
@@ -808,15 +893,14 @@ func dialPairing(ctx context.Context, pending *PendingSession, phoneNumber strin
 					// completePairing (via the PairSuccess event) flips the
 					// status; nothing to do here.
 				default: // timeout, error, multidevice-not-enabled, ...
-					pending.mu.Lock()
-					if pending.status == "pending" {
-						pending.status = "error"
-						pending.errMessage = item.Event
-						if item.Error != nil {
-							pending.errMessage = item.Error.Error()
-						}
+					reason, message := pairRejected, item.Event
+					if item.Event == whatsmeow.QRChannelTimeout.Event {
+						reason = pairTimeout
 					}
-					pending.mu.Unlock()
+					if item.Error != nil {
+						message = item.Error.Error()
+					}
+					pending.fail(reason, message)
 				}
 			}
 		}()
@@ -831,8 +915,9 @@ func dialPairing(ctx context.Context, pending *PendingSession, phoneNumber strin
 			ctx, phoneNumber, true, whatsmeow.PairClientChrome, "Chrome (Linux)",
 		)
 		if err != nil {
+			state, err := failedPhone(pending, err) // first, so the disconnect says nothing of its own
 			session.Client.Disconnect()
-			return nil, fmt.Errorf("pair phone: %w", err)
+			return state, err
 		}
 		pending.mu.Lock()
 		pending.pairingCode = code
@@ -846,14 +931,15 @@ func dialPairing(ctx context.Context, pending *PendingSession, phoneNumber strin
 	for {
 		select {
 		case <-deadline:
+			pending.fail(pairTimeout, "WhatsApp sent no QR code within 15 seconds")
 			session.Client.Disconnect()
-			return nil, fmt.Errorf("timed out waiting for QR code")
+			return pending.state(), fmt.Errorf("timed out waiting for QR code")
 		case <-time.After(200 * time.Millisecond):
 			state := pending.state()
 			if state.QRCode != "" || state.Status == "error" {
 				if state.Status == "error" {
 					session.Client.Disconnect()
-					return nil, fmt.Errorf("pairing failed: %s", state.Error)
+					return state, fmt.Errorf("pairing failed: %s", state.Error)
 				}
 				return state, nil
 			}
@@ -880,23 +966,14 @@ func (m *Manager) PendingState(id string) *PairingState {
 // re-pairing is not what a flaky network calls for. Disconnect runs off the
 // event goroutine that delivered the event, which is the one holding the
 // socket.
-func (m *Manager) failPending(session *Session, reason string) {
+func (m *Manager) failPending(session *Session, reason, message string) {
 	if session.Address != "" || session.Pending == nil {
 		return
 	}
-
-	session.Pending.mu.Lock()
-	stale := session.Pending.status != "pending"
-	if !stale {
-		session.Pending.status = "error"
-		session.Pending.errMessage = reason
-	}
-	session.Pending.mu.Unlock()
-	if stale {
+	if !session.Pending.fail(reason, message) {
 		return
 	}
-
-	m.log.Warnf("Pairing %s failed: %s", session.Pending.ID, reason)
+	m.log.Warnf("Pairing %s failed (%s): %s", session.Pending.ID, reason, message)
 	go session.Client.Disconnect()
 }
 
@@ -945,8 +1022,9 @@ func (m *Manager) completePairing(session *Session, ownJID types.JID) {
 		m.log.Errorf("Save mapping for %s failed: %v", ownJID, err)
 	}
 
+	// the device the pairing linked; device_jid is contract 1's name for it
 	if err := session.receiver.PostSessionEvent(
-		session.word("connected", map[string]any{"device_jid": ownJID.String()}),
+		session.word("connected", map[string]any{"device": ownJID.String(), "device_jid": ownJID.String()}),
 	); err != nil {
 		m.log.Errorf("Notify connected for %s failed: %v", ownJID, err)
 	}

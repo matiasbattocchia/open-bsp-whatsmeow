@@ -20,10 +20,10 @@ import (
 
 // readRoutes registers the read family on the session's routes.
 func (s *Server) readRoutes(session *http.ServeMux) {
-	session.HandleFunc("GET /sessions/{session}/people/{peer}", s.auth(s.handlePerson))
-	session.HandleFunc("GET /sessions/{session}/people/{peer}/picture", s.auth(s.handlePersonPicture))
-	session.HandleFunc("GET /sessions/{session}/chats/{chat}/members", s.auth(s.handleMembers))
-	session.HandleFunc("GET /sessions/{session}/contacts", s.auth(s.handleSessionContacts))
+	session.HandleFunc("GET /sessions/{session}/people/{peer}", s.auth2(s.handlePerson))
+	session.HandleFunc("GET /sessions/{session}/people/{peer}/picture", s.auth2(s.handlePersonPicture))
+	session.HandleFunc("GET /sessions/{session}/chats/{chat}/members", s.auth2(s.handleMembers))
+	session.HandleFunc("GET /sessions/{session}/contacts", s.auth2(s.handleSessionContacts))
 }
 
 // readSession answers the session a read names, or writes the refusal. A read

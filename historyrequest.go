@@ -116,8 +116,8 @@ func createHistoryRequests(ctx context.Context, db *sql.DB) error {
 
 // historyRoutes registers the history family on the session's routes.
 func (s *Server) historyRoutes(session *http.ServeMux) {
-	session.HandleFunc("POST /sessions/{session}/chats/{chat}/history", s.auth(s.handleHistoryRequest))
-	session.HandleFunc("GET /sessions/{session}/chats/{chat}/messages", s.auth(s.handleChatMessages))
+	session.HandleFunc("POST /sessions/{session}/chats/{chat}/history", s.auth2(s.handleHistoryRequest))
+	session.HandleFunc("GET /sessions/{session}/chats/{chat}/messages", s.auth2(s.handleChatMessages))
 }
 
 // handleChatMessages is GET /sessions/{session}/chats/{chat}/messages: WhatsApp

@@ -190,3 +190,104 @@ func TestASessionsRoutesLeaveThePairingsAlone(t *testing.T) {
 		t.Errorf("a session's medium: %d %q", resp.StatusCode, data)
 	}
 }
+
+// What a capability WhatsApp does not declare would serve answers 501 in JSON,
+// naming the capability, header or not, and changes nothing: a release above all,
+// which before this logged the account out. The session stays held, its device
+// linked and its store as it was. Catches a consumer that asks to release a
+// session losing it, and Telegram's routes answering WhatsApp's consumers 404.
+func TestWhatWhatsAppDoesNotDeclareAnswers501AndChangesNothing(t *testing.T) {
+	m, _ := pullHarness(t)
+	session := heldSession(t, m, "acme", "5491155550100", 1)
+	key := session.key().String()
+	server := httptest.NewServer((&Server{cfg: &Config{BridgeToken: "t"}, manager: m, log: waLog.Noop}).routes())
+	defer server.Close()
+	before := deviceState(t, m)
+
+	for _, call := range []struct{ method, path, capability string }{
+		{http.MethodDelete, "/sessions/" + key + "?logout=false", "sessions.release"},
+		{http.MethodDelete, "/sessions/" + session.Address + "?logout=false", "sessions.release"},
+		{http.MethodPost, "/sessions/pending/4be0a1c39f2d7e18", "pairing.steps"},
+		{http.MethodPost, "/sessions/import", "sessions.import"},
+		{http.MethodPost, "/sessions/" + key + "/start", "sessions.import"},
+	} {
+		resp, data := contractCall(t, server, call.method, call.path, "", `{"code": "41532"}`)
+		var refusal struct{ Code, Capability string }
+		if err := json.Unmarshal(data, &refusal); err != nil || resp.StatusCode != http.StatusNotImplemented ||
+			refusal.Code != "unsupported" || refusal.Capability != call.capability {
+			t.Errorf("%s %s: %d %s, want 501 unsupported %s", call.method, call.path, resp.StatusCode, data, call.capability)
+		}
+	}
+	if m.Get(session.key()) != session {
+		t.Error("the session the release named is no longer held")
+	}
+	if after := deviceState(t, m); !reflect.DeepEqual(after, before) {
+		t.Errorf("the store changed:\nbefore %v\nafter  %v", before, after)
+	}
+}
+
+// A bearer refused on a route of contract 2's own, or on one named by a session's
+// key, is JSON 401 unauthorized without the header, as everything those routes
+// answer is; contract 1's routes named by number keep v0.3.0's plain text.
+// Catches the refusal written before the route said whose it is.
+func TestAWrongBearerIsRefusedInTheRoutesOwnWords(t *testing.T) {
+	m, session := pullHarness(t)
+	server := httptest.NewServer((&Server{cfg: &Config{BridgeToken: "t"}, manager: m, log: waLog.Noop}).routes())
+	defer server.Close()
+	key, number := session.key().String(), session.Address
+	refused := func(method, path, bearer string) (*http.Response, string) {
+		t.Helper()
+		req, _ := http.NewRequest(method, server.URL+path, strings.NewReader(`{}`))
+		if bearer != "" {
+			req.Header.Set("Authorization", "Bearer "+bearer)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		data, _ := io.ReadAll(resp.Body)
+		return resp, string(data)
+	}
+
+	for _, call := range []struct{ method, path string }{
+		{http.MethodGet, "/capabilities"},
+		{http.MethodGet, "/sessions"},
+		{http.MethodPost, "/sessions/import"},
+		{http.MethodPost, "/sessions/pending/4be0a1c39f2d7e18"},
+		{http.MethodGet, "/sessions/" + key},
+		{http.MethodPatch, "/sessions/" + key},
+		{http.MethodDelete, "/sessions/" + key},
+		{http.MethodPost, "/sessions/" + key + "/pull"},
+		{http.MethodGet, "/sessions/" + key + "/filter"},
+		{http.MethodPut, "/sessions/" + key + "/filter"},
+		{http.MethodPost, "/sessions/" + key + "/dispatch"},
+		{http.MethodPost, "/sessions/" + key + "/start"},
+		{http.MethodGet, "/sessions/" + key + "/people/self"},
+		{http.MethodGet, "/sessions/" + key + "/chats"},
+		{http.MethodPost, "/sessions/" + key + "/chats/120363000000000001@g.us/history"},
+		{http.MethodGet, "/sessions/" + key + "/contacts"},
+	} {
+		for _, bearer := range []string{"", "tt"} {
+			resp, data := refused(call.method, call.path, bearer)
+			var refusal struct{ Code string }
+			if err := json.Unmarshal([]byte(data), &refusal); err != nil || resp.StatusCode != http.StatusUnauthorized ||
+				resp.Header.Get("Content-Type") != "application/json" || refusal.Code != "unauthorized" {
+				t.Errorf("%s %s, bearer %q: %d %q, want JSON 401 unauthorized", call.method, call.path, bearer, resp.StatusCode, data)
+			}
+		}
+	}
+	for _, call := range []struct{ method, path string }{
+		{http.MethodPost, "/dispatch"},
+		{http.MethodPost, "/sessions"},
+		{http.MethodGet, "/sessions/pending/4be0a1c39f2d7e18"},
+		{http.MethodGet, "/sessions/" + number},
+		{http.MethodPost, "/sessions/" + number + "/pull"},
+		{http.MethodGet, "/contacts/" + number},
+		{http.MethodGet, "/groups/" + number},
+	} {
+		if resp, data := refused(call.method, call.path, "tt"); resp.StatusCode != http.StatusUnauthorized || data != "unauthorized\n" {
+			t.Errorf("%s %s: %d %q, want contract 1's plain 401", call.method, call.path, resp.StatusCode, data)
+		}
+	}
+}

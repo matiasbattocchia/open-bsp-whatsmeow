@@ -35,14 +35,14 @@ const (
 
 // chatRoutes registers the chats on the session's routes.
 func (s *Server) chatRoutes(session *http.ServeMux) {
-	session.HandleFunc("GET /sessions/{session}/chats", s.auth(s.handleChatList))
-	session.HandleFunc("POST /sessions/{session}/chats", s.auth(s.handleChatCreate))
-	session.HandleFunc("POST /sessions/{session}/chats/join", s.auth(s.handleChatJoin))
-	session.HandleFunc("GET /sessions/{session}/chats/{chat}", s.auth(s.handleChat))
-	session.HandleFunc("PATCH /sessions/{session}/chats/{chat}", s.auth(s.handleChatRename))
-	session.HandleFunc("DELETE /sessions/{session}/chats/{chat}", s.auth(s.handleChatLeave))
-	session.HandleFunc("POST /sessions/{session}/chats/{chat}/members", s.auth(s.handleChatAdd))
-	session.HandleFunc("DELETE /sessions/{session}/chats/{chat}/members", s.auth(s.handleChatRemove))
+	session.HandleFunc("GET /sessions/{session}/chats", s.auth2(s.handleChatList))
+	session.HandleFunc("POST /sessions/{session}/chats", s.auth2(s.handleChatCreate))
+	session.HandleFunc("POST /sessions/{session}/chats/join", s.auth2(s.handleChatJoin))
+	session.HandleFunc("GET /sessions/{session}/chats/{chat}", s.auth2(s.handleChat))
+	session.HandleFunc("PATCH /sessions/{session}/chats/{chat}", s.auth2(s.handleChatRename))
+	session.HandleFunc("DELETE /sessions/{session}/chats/{chat}", s.auth2(s.handleChatLeave))
+	session.HandleFunc("POST /sessions/{session}/chats/{chat}/members", s.auth2(s.handleChatAdd))
+	session.HandleFunc("DELETE /sessions/{session}/chats/{chat}/members", s.auth2(s.handleChatRemove))
 }
 
 // chatListing is one chat of the list. A chat on ignore has no last activity:

@@ -201,11 +201,11 @@ What the bridge takes from these events and does not send:
 
 | Word | Bridge | OpenBSP | liquen |
 |---|---|---|---|
-| `connected` on pairing, also of a number its owner held, whose old session it replaces | sends | used: the account connected | used: `connected` |
+| `connected` on pairing, also of a number its owner held, whose old session it replaces; `extra.device` and `device_jid` name the device linked | sends | used: the account connected; `device` ignored | used: `connected`; `device` ignored |
 | `connected` on a reconnect (no `device_jid`) | sends | used: lifts a `replaced` or `outdated` issue, nothing else, and not while another organization has the number connected | used: `connected` |
 | `disconnected` | sends | ignored: whatsmeow reconnects by itself | used: `unavailable` |
 | `disconnected` with `cause: "keys_unavailable"`, once, for a session whose keys do not open (locked, API.md, Sealing) | sends | ignored, as any `disconnected` | used: `unavailable`; `cause` ignored |
-| `logged_out`, also to the consumer of a session its owner paired again to deliver elsewhere (`cause: "replaced"`), before that pairing's `connected` | sends | used: disconnected, with an issue | used: `signed_out` |
+| `logged_out`: `cause: "unlinked"` when the phone or WhatsApp unlinked the device, with WhatsApp's `reason` code when it gives one; `cause: "replaced"` to the consumer of a session its owner paired again to deliver elsewhere, before that pairing's `connected` | sends | used: disconnected, with an issue; `cause` ignored | used: `signed_out`; `cause` ignored |
 | `temporary_ban` | sends | used: disconnected, with an issue | used: `suspended` |
 | `replaced` (`StreamReplaced`), two minutes later, unless the process ended or reconnected | sends | used: disconnected, with the issue `replaced` | used: `unavailable` |
 | `client_outdated` (`ClientOutdated`), once a process | sends | used: disconnected, with the issue `outdated` | used: `failing` |

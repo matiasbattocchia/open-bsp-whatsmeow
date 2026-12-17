@@ -57,21 +57,24 @@ func (s *Server) routes() http.Handler {
 	session := http.NewServeMux()
 	session.HandleFunc("POST /sessions/{session}/pull", s.auth(s.handlePull))
 	session.HandleFunc("GET /sessions/{session}/media/{id}", s.auth(s.handleMedium))
-	session.HandleFunc("GET /sessions/{session}/filter", s.auth(s.handleFilter))
-	session.HandleFunc("PUT /sessions/{session}/filter", s.auth(s.handleWriteFilter))
+	session.HandleFunc("GET /sessions/{session}/filter", s.auth2(s.handleFilter))
+	session.HandleFunc("PUT /sessions/{session}/filter", s.auth2(s.handleWriteFilter))
 	s.readRoutes(session)
 	s.chatRoutes(session)
 	s.historyRoutes(session)
-	session.HandleFunc("POST /sessions/{session}/dispatch", s.auth(s.handleSessionDispatch))
+	session.HandleFunc("POST /sessions/{session}/dispatch", s.auth2(s.handleSessionDispatch))
+	session.HandleFunc("POST /sessions/{session}/start", s.auth2(s.handleStart))
 
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /capabilities", s.auth(s.handleCapabilities))
+	mux.HandleFunc("GET /capabilities", s.auth2(s.handleCapabilities))
 	mux.HandleFunc("POST /dispatch", s.auth(s.handleDispatch))
 	mux.HandleFunc("POST /sessions", s.auth(s.handleCreateSession))
-	mux.HandleFunc("GET /sessions", s.auth(s.handleSessions))
+	mux.HandleFunc("GET /sessions", s.auth2(s.handleSessions))
+	mux.HandleFunc("POST /sessions/import", s.auth2(s.handleImport))
 	mux.HandleFunc("GET /sessions/pending/{id}", s.auth(s.handlePendingState))
+	mux.HandleFunc("POST /sessions/pending/{id}", s.auth2(s.handlePairingStep))
 	mux.HandleFunc("GET /sessions/{session}", s.auth(s.handleSessionStatus))
-	mux.HandleFunc("PATCH /sessions/{session}", s.auth(s.handleSessionUpdate))
+	mux.HandleFunc("PATCH /sessions/{session}", s.auth2(s.handleSessionUpdate))
 	mux.HandleFunc("DELETE /sessions/{session}", s.auth(s.handleLogout))
 	mux.Handle("/sessions/{session}/{leaf...}", session)
 	mux.HandleFunc("GET /contacts/{address}", s.auth(s.handleContacts))
@@ -107,11 +110,24 @@ func (s *Server) auth(next http.HandlerFunc) http.HandlerFunc {
 			}
 		}()
 
+		if _, keyed := parseSessionKey(r.PathValue("session")); keyed {
+			contract2Route(r) // contract 1 names a session by its number alone
+		}
 		if !bearerMatches(r.Header.Get("Authorization"), s.cfg.BridgeToken) {
 			apiError(w, r, http.StatusUnauthorized, "unauthorized", "unauthorized", nil)
 			return
 		}
 		next(w, r)
+	}
+}
+
+// auth2 is auth for a route of contract 2's own, which answers in contract 2's
+// words whatever the request says: a bearer it refuses too, in JSON.
+func (s *Server) auth2(next http.HandlerFunc) http.HandlerFunc {
+	authed := s.auth(next)
+	return func(w http.ResponseWriter, r *http.Request) {
+		contract2Route(r)
+		authed(w, r)
 	}
 }
 
@@ -1242,6 +1258,12 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		r.Context(), owner, req.PhoneNumber, req.AgentID, req.WebhookURL, req.Delivery, history, req.WindowHours, req.Filter,
 	)
 	if err != nil {
+		if result != nil && speaks2(r) {
+			// the pairing failed at once: its error state says why (API.md,
+			// When pairing fails), where contract 1 answered 500
+			writeJSON(w, result)
+			return
+		}
 		apiError(w, r, http.StatusInternalServerError, "", err.Error(), nil)
 		return
 	}
@@ -1691,8 +1713,14 @@ func digitsOf(query string) string {
 const contactLimit = 25
 
 // handleLogout logs a session out, by either name; a session the bridge does
-// not hold (WhatsApp logged it out already, or it never paired) is a 404.
+// not hold (WhatsApp logged it out already, or it never paired) is a 404. A
+// release (?logout=false) is not WhatsApp's: it is refused before anything is
+// read, and the session stays as it was, linked.
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Query().Get("logout") == "false" {
+		unsupported(w, r, "sessions.release", "releasing a session without its logout is not this bridge's")
+		return
+	}
 	ref := r.PathValue("session")
 	session, ok := s.session(w, r, ref)
 	if !ok {

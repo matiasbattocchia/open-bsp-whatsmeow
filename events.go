@@ -65,20 +65,37 @@ func (m *Manager) handle(session *Session, evt any) error {
 		// it. Fail the pending session now — otherwise the poll keeps
 		// answering "pending" until the 10-minute TTL, promising a code the
 		// server has already forgotten.
-		m.failPending(session, "pairing window closed — request a new code")
+		m.failPending(session, pairTimeout, "pairing window closed — request a new code")
 
 	case *events.StreamError:
-		m.failPending(session, "pairing stream error: "+v.Code)
+		m.failPending(session, pairRejected, "pairing stream error: "+v.Code)
+
+	case *events.PairError:
+		m.failPending(session, pairRejected, fmt.Sprintf("pairing failed: %v", v.Error))
 
 	case *events.LoggedOut:
+		if session.Address == "" {
+			// a pairing WhatsApp logs out before it paired is a pairing refused;
+			// 406 is what WhatsApp's own client calls BANNED
+			reason := pairRejected
+			if v.Reason == events.ConnectFailureUnknownLogout {
+				reason = pairBanned
+			}
+			m.failPending(session, reason, fmt.Sprintf("logged out: %v", v.Reason))
+			return nil
+		}
 		m.log.Warnf("Session %s logged out (reason %d)", session.Address, v.Reason)
 		// what it held of a queue still draining is owed, before the word that ends it
 		if err := m.flushOffline(session); err != nil {
 			m.log.Errorf("Release the queue held for %s failed: %v", session.key(), err)
 		}
-		if err := session.receiver.PostSessionEvent(
-			session.word("logged_out", map[string]any{"reason": int(v.Reason)}),
-		); err != nil {
+		// the phone unlinked the device, or WhatsApp did; the code is WhatsApp's
+		// when the logout came as a connect failure
+		extra := map[string]any{"cause": "unlinked"}
+		if v.OnConnect {
+			extra["reason"] = int(v.Reason)
+		}
+		if err := session.receiver.PostSessionEvent(session.word("logged_out", extra)); err != nil {
 			m.log.Errorf("Notify logged_out for %s failed: %v", session.Address, err)
 		}
 		// The phone unlinked us: whatsmeow has already deleted the device, so
@@ -89,6 +106,10 @@ func (m *Manager) handle(session *Session, evt any) error {
 		}
 
 	case *events.TemporaryBan:
+		if session.Address == "" {
+			m.failPending(session, pairBanned, v.String())
+			return nil
+		}
 		// WhatsApp barred the number for a while: nothing goes in or out until it
 		// lifts, and the receiver should say so rather than call it a drop.
 		m.log.Warnf("Session %s temporarily banned: %v", session.Address, v)
@@ -102,6 +123,7 @@ func (m *Manager) handle(session *Session, evt any) error {
 
 	case *events.ClientOutdated:
 		// WhatsApp refuses this whatsmeow: no dial takes until the bridge is upgraded.
+		m.failPending(session, pairRejected, "WhatsApp refuses this client: it is outdated")
 		m.log.Errorf("WhatsApp refused %s: the client is outdated", session.Address)
 		if session.Address != "" && session.outdated.CompareAndSwap(false, true) {
 			m.postSessionEvent(session, "client_outdated", nil)

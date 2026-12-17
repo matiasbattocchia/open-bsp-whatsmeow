@@ -3,12 +3,16 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
+	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/proto/waAdv"
 	"go.mau.fi/whatsmeow/store"
 	"go.mau.fi/whatsmeow/types"
@@ -227,5 +231,146 @@ func TestANumberAloneNamesItsOneSession(t *testing.T) {
 	_, data = contractCall(t, server, http.MethodGet, "/sessions?owner=second", "", "")
 	if _ = json.Unmarshal(data, &listed); len(listed.Sessions) != 1 || listed.Sessions[0].Session != second.key().String() {
 		t.Errorf("second's sessions: %s", data)
+	}
+}
+
+// pendingOf is the pairing a POST /sessions answer names.
+func pendingOf(t *testing.T, m *Manager, answer []byte) *PendingSession {
+	t.Helper()
+	var state PairingState
+	if err := json.Unmarshal(answer, &state); err != nil || state.Pairing == "" {
+		t.Fatalf("the pairing answered %s", answer)
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.pending[state.Pairing]
+}
+
+// A pairing that fails says why, in API.md's words: the socket WhatsApp closes or
+// 10 minutes passing is a timeout, a ban is banned, anything else WhatsApp
+// refuses is rejected, its own words in error. Catches a failed pairing whose
+// consumer can tell a typo from a ban only by parsing the error's text.
+func TestAFailedPairingSaysWhy(t *testing.T) {
+	m, server := compatServer(t, openStore(t, filepath.Join(t.TempDir(), "bridge.db")), &Config{})
+	pair := func(t *testing.T) *PendingSession {
+		t.Helper()
+		resp, data := contractCall(t, server, http.MethodPost, "/sessions", "2", `{"owner": "acme", "delivery": "pull"}`)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("pairing: %d %s", resp.StatusCode, data)
+		}
+		return pendingOf(t, m, data)
+	}
+	stateOf := func(t *testing.T, pending *PendingSession) PairingState {
+		t.Helper()
+		_, data := contractCall(t, server, http.MethodGet, "/sessions/pending/"+pending.ID, "2", "")
+		var state PairingState
+		if err := json.Unmarshal(data, &state); err != nil {
+			t.Fatalf("the pairing's state: %s", data)
+		}
+		return state
+	}
+
+	for _, tc := range []struct {
+		name   string
+		event  any
+		reason string
+		words  string
+	}{
+		{"WhatsApp closes the pairing's socket", &events.Disconnected{}, pairTimeout, "pairing window closed"},
+		{"a stream error", &events.StreamError{Code: "515"}, pairRejected, "515"},
+		{"a ban", &events.TemporaryBan{Code: events.TempBanSentToTooManyPeople}, pairBanned, "banned"},
+		{"a logout WhatsApp's client calls BANNED", &events.LoggedOut{OnConnect: true, Reason: events.ConnectFailureUnknownLogout},
+			pairBanned, "logged out"},
+		{"a pairing that does not finish", &events.PairError{Error: errors.New("invalid device identity HMAC")},
+			pairRejected, "invalid device identity HMAC"},
+		{"an outdated client", &events.ClientOutdated{}, pairRejected, "outdated"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pending := pair(t)
+			m.handleEvent(pending.Session, tc.event)
+			if state := stateOf(t, pending); state.Status != "error" || state.Reason != tc.reason || !strings.Contains(state.Error, tc.words) {
+				t.Errorf("the pairing is %+v, want error %s with %q", state, tc.reason, tc.words)
+			}
+			if words := wordsOf(t, m.stream, sessionKey{owner: "acme"}.String()); len(words) != 0 {
+				t.Errorf("a failed pairing said %v to a stream", words)
+			}
+		})
+	}
+
+	t.Run("10 minutes pass", func(t *testing.T) {
+		pending := pair(t)
+		pending.mu.Lock()
+		pending.createdAt = time.Now().Add(-pendingTTL - time.Minute)
+		pending.mu.Unlock()
+		if state := stateOf(t, pending); state.Status != "error" || state.Reason != pairTimeout {
+			t.Errorf("the pairing is %+v, want error timeout", state)
+		}
+	})
+
+	// WhatsApp refuses the number at once: contract 2 hears the failed pairing,
+	// contract 1 the 500 it always heard
+	m.dial = func(_ context.Context, pending *PendingSession, phone string) (*PairingState, error) {
+		return failedPhone(pending, whatsmeow.ErrPhoneNumberIsNotInternational)
+	}
+	resp, data := contractCall(t, server, http.MethodPost, "/sessions", "2", `{"owner": "acme", "delivery": "pull", "phone_number": "01155550100"}`)
+	var state PairingState
+	if _ = json.Unmarshal(data, &state); resp.StatusCode != http.StatusOK || state.Status != "error" || state.Reason != pairPhoneInvalid {
+		t.Errorf("a number WhatsApp will not pair by: %d %s", resp.StatusCode, data)
+	}
+	resp, data = contractCall(t, server, http.MethodPost, "/sessions", "", `{"organization_id": "acme", "delivery": "pull", "phone_number": "01155550100"}`)
+	if resp.StatusCode != http.StatusInternalServerError || !strings.HasPrefix(string(data), "pair phone: ") {
+		t.Errorf("the same by contract 1: %d %q, want v0.3.0's 500", resp.StatusCode, data)
+	}
+	if got := phoneReason(&whatsmeow.IQError{Code: 400}); got != pairRejected {
+		t.Errorf("WhatsApp refusing a number it could be is %s, want rejected", got)
+	}
+}
+
+// A pairing's connected names the device it linked, as device and, for contract 1,
+// device_jid; a reconnect's names none. A logout from the phone says it was
+// unlinked, with WhatsApp's code when the logout came as one. Catches a consumer
+// left to tell a new device from a reconnect, and a logout from the phone from a
+// pairing again, by which fields happen to be there.
+func TestAPairingsConnectedNamesItsDeviceAndAnUnlinkSaysSo(t *testing.T) {
+	m, server := compatServer(t, openStore(t, filepath.Join(t.TempDir(), "bridge.db")), &Config{})
+	number := "5491155550100"
+	_, data := contractCall(t, server, http.MethodPost, "/sessions", "2", `{"owner": "acme", "delivery": "pull"}`)
+	pairNow(t, m, data, number)
+	session := m.Get(sessionKey{owner: "acme", address: number})
+	if session == nil {
+		t.Fatal("the pairing did not complete")
+	}
+	m.postLinkState(session, "connected") // what a reconnect says
+	m.handleEvent(session, &events.LoggedOut{OnConnect: true, Reason: events.ConnectFailureLoggedOut})
+
+	var extras []map[string]any
+	for _, item := range readStream(t, m.stream, session.key().String(), "", 0) {
+		var word SessionEvent
+		if err := json.Unmarshal(item.Body, &word); err == nil && item.Type == itemEvent {
+			extras = append(extras, word.Extra)
+		}
+	}
+	device := types.JID{User: number, Device: 3, Server: types.DefaultUserServer}.String()
+	if len(extras) != 3 {
+		t.Fatalf("the stream holds %d word(s), want connected, connected, logged_out", len(extras))
+	}
+	if extras[0]["device"] != device || extras[0]["device_jid"] != device {
+		t.Errorf("the pairing's connected says %v, want device and device_jid %s", extras[0], device)
+	}
+	if len(extras[1]) != 0 {
+		t.Errorf("a reconnect's connected says %v, want nothing", extras[1])
+	}
+	if extras[2]["cause"] != "unlinked" || extras[2]["reason"] != float64(events.ConnectFailureLoggedOut) {
+		t.Errorf("the logout says %v, want cause unlinked and reason 401", extras[2])
+	}
+
+	// a logout by a stream error carries no code of WhatsApp's
+	m2, session2, _ := intakeHarness(t)
+	m2.handleEvent(session2, &events.LoggedOut{})
+	items := readStream(t, m2.stream, session2.key().String(), "", 0)
+	var word SessionEvent
+	if len(items) != 1 || json.Unmarshal(items[0].Body, &word) != nil || word.Event != "logged_out" ||
+		!reflect.DeepEqual(word.Extra, map[string]any{"cause": "unlinked"}) {
+		t.Errorf("a logout by a stream error: %+v", items)
 	}
 }

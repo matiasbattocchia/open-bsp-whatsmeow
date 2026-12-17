@@ -89,6 +89,7 @@ func startedBridge(t *testing.T, path string, sealer Sealer, retry time.Duration
 	var dials atomic.Int32
 	m.connect = func(*Session) error { dials.Add(1); return nil }
 	m.keysRetry = retry
+	m.jitter = func() time.Duration { return 0 } // dialled as Start runs, to be counted
 	if err := m.Start(context.Background()); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
@@ -412,6 +413,52 @@ func testPairingAgainForgetsLocked(t *testing.T, newStore func() string) {
 	}
 	if mappings := state["bridge_sessions"]; len(mappings) != 1 || mappings[0][0] != session.DeviceJID {
 		t.Errorf("the mappings are %v, want the new pairing's alone", mappings)
+	}
+}
+
+// A start dials each session it resumes after a wait of its own, drawn for each,
+// and answers before any of them: never every session at the same instant. The
+// draw stays under START_JITTER and varies. Catches a restart that dials
+// WhatsApp for every session of its store at once.
+func TestAStartDialsEachSessionAfterItsOwnJitter(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "bridge.db")
+	clearStore(t, path)
+	st := openStore(t, path)
+	other := linkedDevice(t, st, "5491166660200", 1)
+	if err := st.SaveMapping(context.Background(), SessionMapping{DeviceJID: other.ID.String(),
+		OrganizationID: "org", Address: "5491166660200", Delivery: deliveryPull}); err != nil {
+		t.Fatal(err)
+	}
+	m := NewManager(st, NewOpenBSP(&Config{BridgeToken: "t"}), waLog.Noop)
+	t.Cleanup(m.outbox.Close)
+	var dials, draws atomic.Int32
+	m.connect = func(*Session) error { dials.Add(1); return nil }
+	m.jitter = func() time.Duration { return time.Duration(draws.Add(1)) * 20 * time.Millisecond }
+	if err := m.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	if n := dials.Load(); n != 0 {
+		t.Fatalf("%d session(s) dialled as the start ran, before any jitter", n)
+	}
+	if n := draws.Load(); n != 2 {
+		t.Errorf("%d wait(s) drawn for 2 sessions", n)
+	}
+	for deadline := time.Now().Add(5 * time.Second); dials.Load() < 2; time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("%d of 2 sessions dialled once their waits passed", dials.Load())
+		}
+	}
+
+	seen := map[time.Duration]bool{}
+	for range 50 {
+		wait := (&Manager{}).startJitter()
+		if wait < 0 || wait >= START_JITTER {
+			t.Fatalf("a wait of %s, want under %s", wait, START_JITTER)
+		}
+		seen[wait] = true
+	}
+	if len(seen) < 2 {
+		t.Error("every session drew the same wait")
 	}
 }
 

@@ -212,7 +212,9 @@ What follows is what is WhatsApp's own in them.
   and stream, and touches nothing of the first.
 - `GET /sessions/pending/{session_id}` — poll during pairing (QR codes
   rotate ~20s): `{session_id, status: pending|paired|error, qr_code?,
-  pairing_code?, address?, error?}`.
+  pairing_code?, address?, reason?, error?}`; a failed pairing's `reason` is
+  API.md's (`timeout`, `phone_invalid`, `banned`, `rejected`), WhatsApp's own
+  words in `error`.
 - `GET /sessions/{address}` — `{address, connected, logged_in}`, in contract
   2's shape, which carries them.
 - `POST /sessions/{address}/pull`, `GET /sessions/{address}/media/{id}` — a
@@ -363,12 +365,14 @@ Working end to end:
   session connects, daily since, and when WhatsApp says its picture or about
   changed
 - QR + phone-code pairing with rotation polling, logout, session-death
-  (`logged_out`) notification to management, and `temporary_ban`,
+  (`logged_out`, `cause: "unlinked"` with WhatsApp's `reason` code when it
+  gives one) notification to management, and `temporary_ban`,
   `client_outdated` (WhatsApp refuses this whatsmeow) and `replaced` (another
   connection took the session over, said two minutes later so a deploy's
   overlap is not taken for one); and link state: `disconnected` when a
   socket drops, `connected` when whatsmeow has it back — a pairing's
-  `connected` carries `extra.device_jid`, a reconnect's none
+  `connected` carries `extra.device` (and `device_jid`, contract 1's name for
+  it), a reconnect's none
 - An app-state collection that fails its checksum — the account's archive,
   mute, pin and label changes stop syncing — is fetched whole again, at most
   once an hour, and syncs from there

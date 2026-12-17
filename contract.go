@@ -205,6 +205,30 @@ func (s *Server) capabilities() map[string]any {
 	}
 }
 
+// unsupported answers a call a capability this bridge does not declare would
+// serve: 501, in contract 2's words, naming the capability.
+func unsupported(w http.ResponseWriter, r *http.Request, capability, message string) {
+	contract2Route(r)
+	apiError(w, r, http.StatusNotImplemented, "unsupported", message, map[string]any{"capability": capability})
+}
+
+// handlePairingStep is POST /sessions/pending/{id}: a WhatsApp pairing waits
+// for no code and no password, so it takes no steps.
+func (s *Server) handlePairingStep(w http.ResponseWriter, r *http.Request) {
+	unsupported(w, r, "pairing.steps", "a WhatsApp pairing takes no steps: the QR code or the phone's code is all")
+}
+
+// handleImport is POST /sessions/import, and handleStart POST
+// /sessions/{session}/start, which starts what an import left stopped: a
+// WhatsApp session is never moved between holders.
+func (s *Server) handleImport(w http.ResponseWriter, r *http.Request) {
+	unsupported(w, r, "sessions.import", "importing a session is not this bridge's: pair the number")
+}
+
+func (s *Server) handleStart(w http.ResponseWriter, r *http.Request) {
+	unsupported(w, r, "sessions.import", "starting an imported session is not this bridge's: it imports none")
+}
+
 func (s *Server) handleCapabilities(w http.ResponseWriter, r *http.Request) {
 	contract2Route(r)
 	writeJSON(w, s.capabilities())
