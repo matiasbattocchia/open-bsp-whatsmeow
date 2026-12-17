@@ -24,6 +24,8 @@ const schemaName = "whatsmeow"
 type Store struct {
 	DB        *sql.DB
 	Container *sqlstore.Container
+	// Where the devices' long-term keys live while a sealer seals them (devices.go).
+	keys *keyring
 
 	// Each session's rule, as bridge_filters keeps it (filter.go).
 	filters filterCache
@@ -242,6 +244,11 @@ func finishOpen(ctx context.Context, db *sql.DB, dialect string, log waLog.Logge
 		}
 	}
 
+	// The devices' sealed keys, while a sealer seals them (devices.go).
+	if err := createSealedKeys(ctx, db, bytes); err != nil {
+		return nil, fmt.Errorf("create bridge_sealed_keys: %w", err)
+	}
+
 	// Every poll seen, by its external id: a vote names its choices only by their
 	// SHA-256, so reading one back needs the names the poll hashed.
 	if _, err := db.ExecContext(ctx, `
@@ -318,7 +325,7 @@ func finishOpen(ctx context.Context, db *sql.DB, dialect string, log waLog.Logge
 		return nil, fmt.Errorf("key rows by session: %w", err)
 	}
 
-	return &Store{DB: db, Container: container}, nil
+	return &Store{DB: db, Container: container, keys: &keyring{db: db, inner: container, log: log}}, nil
 }
 
 // keySessionRows files the rows a bridge kept under a number alone, before

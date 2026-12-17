@@ -50,9 +50,39 @@ open-bsp-whatsmeow ─►  whatsapp-web-webhook     (inbound messages)   │
 | `EXIT_WITH_STDIN` | no     | Set: the bridge exits when its stdin closes, so a parent that holds the other end takes it along when it goes, however it goes |
 | `LOG_LEVEL`     | no       | Default `INFO`. Levels are colored on a terminal unless `NO_COLOR` is set |
 | `HISTORY_DAYS`  | no       | How many days of history a pairing that names no range asks the phone for, as a full sync. Default `60`. The request rides the pairing, so a number already paired keeps what it got |
+| `SEALER`        | no       | What seals each session's long-term keys: `kms`, `file`, or unset for none, as before. See [Sealing](#sealing) |
+| `SEALER_KMS_KEY` | with `kms` | The Cloud KMS key's resource name, `projects/<p>/locations/<l>/keyRings/<r>/cryptoKeys/<k>`. The process calls it with its application default credentials, which must be allowed to encrypt and decrypt with it |
+| `SEALER_KEY_FILE` | with `file` | A file holding a 32-byte key: raw, 64 hex digits or base64 (`openssl rand -base64 32`). Keep it off the disk the store is on |
 
 OpenBSP side (`supabase/functions/.env`): set `WHATSAPP_WEB_URL` to this
 service's base URL and `WHATSAPP_WEB_TOKEN` to the same token.
+
+### Sealing
+
+A session is its device's long-term keys: the noise key, the identity key, the
+signed pre-key and the adv secret. With `SEALER` set, the bridge seals them,
+each bound to its session, `<owner>/<address>`, and keeps the sealed copy in
+`bridge_sealed_keys`; the device's row in `whatsmeow_device` holds zeros in their
+place. Signal sessions, pre-keys, app-state keys and the stream are not sealed:
+they rely on the disk's own encryption.
+
+- `kms`: Cloud KMS encrypts and decrypts, with the session as additional
+  authenticated data. The pod needs a Google identity allowed to use the key
+  (`roles/cloudkms.cryptoKeyEncrypterDecrypter` on it), on GKE through workload
+  identity.
+- `file`: AES-256-GCM under the key in `SEALER_KEY_FILE`.
+- **Turned on for a store that has sessions,** the next start seals the keys it
+  finds.
+- **Keys that do not open are never used.** A session whose keys the sealer
+  cannot open (the key file missing, the KMS refusing, `SEALER` removed while
+  keys are sealed) is not connected: its state is `locked`, its consumer hears
+  `disconnected` with `cause: "keys_unavailable"` once, its calls answer
+  `503 keys_unavailable`, and the bridge tries again every 5 minutes. It is
+  never logged out, and its keys are never replaced.
+- **To remove a sealer,** stop the bridge, run `bridge unseal` with the same
+  `DATABASE_URL` and `SEALER*`, which writes the keys back in the clear, then
+  start without `SEALER`. It exits 1, and keeps sealed, any device whose keys
+  do not open.
 
 ## Deployment
 

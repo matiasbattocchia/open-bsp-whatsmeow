@@ -122,11 +122,24 @@ func bearerMatches(header, token string) bool {
 	return subtle.ConstantTimeCompare(got[:], want[:]) == 1
 }
 
-// session answers the session a route names (Manager.Resolve): by its key, a
+// session answers the session a route names (resolve), one whose keys open: a
+// locked session's calls answer 503 keys_unavailable, since nothing it does runs
+// without them. Its stream and its state are read through resolve.
+func (s *Server) session(w http.ResponseWriter, r *http.Request, ref string) (*Session, bool) {
+	session, ok := s.resolve(w, r, ref)
+	if ok && session != nil && session.locked.Load() {
+		apiError(w, r, http.StatusServiceUnavailable, "keys_unavailable",
+			"session "+ref+" is locked: its keys do not open, and the bridge tries them again every 5 minutes", nil)
+		return nil, false
+	}
+	return session, ok
+}
+
+// resolve answers the session a route names (Manager.Resolve): by its key, a
 // route of contract 2's own, or by its number alone, contract 1's. ok is false
 // once the refusal is written, for a number two owners hold. An unknown session
 // is nil and ok, for the route to refuse in its own words.
-func (s *Server) session(w http.ResponseWriter, r *http.Request, ref string) (*Session, bool) {
+func (s *Server) resolve(w http.ResponseWriter, r *http.Request, ref string) (*Session, bool) {
 	if _, keyed := parseSessionKey(ref); keyed {
 		contract2Route(r)
 	}
@@ -146,7 +159,7 @@ func (s *Server) session(w http.ResponseWriter, r *http.Request, ref string) (*S
 // or left a stream in.
 func (s *Server) streamOf(w http.ResponseWriter, r *http.Request) (string, *Session, bool) {
 	ref := r.PathValue("session")
-	session, ok := s.session(w, r, ref)
+	session, ok := s.resolve(w, r, ref)
 	if !ok {
 		return "", nil, false
 	}
@@ -1363,7 +1376,7 @@ func (s *Server) handleMedium(w http.ResponseWriter, r *http.Request) {
 // handleSessionStatus answers a session in contract 2's shape, which carries
 // contract 1's fields too, by either name.
 func (s *Server) handleSessionStatus(w http.ResponseWriter, r *http.Request) {
-	session, ok := s.session(w, r, r.PathValue("session"))
+	session, ok := s.resolve(w, r, r.PathValue("session"))
 	if !ok {
 		return
 	}

@@ -42,6 +42,8 @@ type Config struct {
 	// longest one a session may ask (WINDOW_MAX_HOURS), in hours.
 	WindowHours    int
 	WindowMaxHours int
+	// What seals the devices' long-term keys (SEALER, sealer.go).
+	Sealer SealerConfig
 }
 
 // DEFAULT_WINDOW_HOURS is the window a session has when neither it nor
@@ -82,6 +84,9 @@ func ConfigFromEnv() (*Config, error) {
 	if cfg.WindowHours, cfg.WindowMaxHours, err = windowHours(
 		os.Getenv("WINDOW_HOURS"), os.Getenv("WINDOW_MAX_HOURS"),
 	); err != nil {
+		return nil, err
+	}
+	if cfg.Sealer, err = sealerConfigFromEnv(); err != nil {
 		return nil, err
 	}
 	if cfg.ListenAddr == "" {

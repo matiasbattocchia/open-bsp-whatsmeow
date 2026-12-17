@@ -27,6 +27,9 @@ func (m *Manager) handle(session *Session, evt any) error {
 	if session.retired.Load() {
 		return nil // its number was paired again: the new session speaks for the account
 	}
+	if session.locked.Load() {
+		return nil // nothing it hears without its keys is the account's word, a logout least of all
+	}
 	switch v := evt.(type) {
 	case *events.PairSuccess:
 		if session.Address == "" {

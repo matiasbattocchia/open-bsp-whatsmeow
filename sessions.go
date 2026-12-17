@@ -134,6 +134,10 @@ type Session struct {
 	// what its client still hears is no longer the account's word.
 	retired atomic.Bool
 
+	// Its keys do not open (devices.go): it is not connected, and its calls are
+	// refused, until they do.
+	locked atomic.Bool
+
 	// The people waiting for their profile's first read, or for another since
 	// WhatsApp said it changed (profiles.go).
 	profiles profileQueue
@@ -315,6 +319,11 @@ type Manager struct {
 
 	// The messages not written yet, owed another try (intake.go).
 	tries intakeTries
+
+	// How a held session's socket is dialled, nil its own client's Connect, and
+	// how often a locked session's keys are tried, zero KEYS_RETRY (devices.go).
+	connect   func(*Session) error
+	keysRetry time.Duration
 }
 
 func NewManager(st *Store, openbsp *OpenBSP, log waLog.Logger) *Manager {
@@ -372,11 +381,16 @@ func (m *Manager) Start(ctx context.Context) error {
 			continue
 		}
 
-		session := m.register(device, mapping)
+		session, open := m.resume(ctx, device, mapping)
+		// what the last process held is owed whether or not the keys open: releasing
+		// it needs none
 		if err := m.flushOffline(session); err != nil {
 			m.log.Errorf("Release the queue held for %s failed: %v", session.key(), err)
 		}
-		if err := session.Client.Connect(); err != nil {
+		if !open {
+			continue // locked: never dialled without its keys
+		}
+		if err := m.connectSession(session); err != nil {
 			m.log.Errorf("Connect %s failed: %v", mapping.Address, err)
 		}
 	}
@@ -466,6 +480,9 @@ func (m *Manager) watchForResume() {
 				if session.Address == "" {
 					continue // still pairing: its socket is the pairing one, and dying is its signal
 				}
+				if session.locked.Load() {
+					continue // no keys to dial with: its own retry connects it (devices.go)
+				}
 				session.Client.Disconnect()
 				owed[session], due[session] = 0, now // dead socket: one is owed right now
 			}
@@ -532,6 +549,7 @@ func (m *Manager) register(device *store.Device, mapping *SessionMapping) *Sessi
 		receiver:       m.receiverFor(mapping.Delivery, mapping.WebhookURL),
 	}
 	session.windowHours.Store(int32(mapping.WindowHours))
+	session.locked.Store(holdsPlaceholders(device))
 	client.AddEventHandlerWithSuccessStatus(func(evt any) bool { return m.handleEvent(session, evt) })
 
 	m.mu.Lock()
@@ -691,7 +709,7 @@ func (m *Manager) CreateSession(
 	ctx context.Context, owner, phoneNumber, agentID, webhookURL, delivery string,
 	history HistoryAsk, windowHours int, rule *filterRule,
 ) (*PairingState, error) {
-	device := m.store.Container.NewDevice()
+	device := m.store.NewDevice(owner)
 	session := &Session{
 		Client:         newClient(device, m.log.Sub("client/pairing")),
 		OrganizationID: owner,
@@ -973,7 +991,7 @@ type SessionStatus struct {
 	Address        string         `json:"address"`
 	AgentID        string         `json:"agent_id"`
 	Delivery       string         `json:"delivery"`
-	State          string         `json:"state"` // connected | connecting | disconnected
+	State          string         `json:"state"` // connected | connecting | disconnected | locked
 	Connected      bool           `json:"connected"`
 	LoggedIn       bool           `json:"logged_in"`
 	WindowHours    int            `json:"window_hours"`
@@ -988,6 +1006,8 @@ func (s *Session) status() SessionStatus {
 	}
 	state := "disconnected"
 	switch {
+	case s.locked.Load():
+		state = "locked"
 	case connected && loggedIn:
 		state = "connected"
 	case connected:
@@ -1024,6 +1044,9 @@ func (m *Manager) SetWindow(ctx context.Context, session *Session, hours int) er
 
 // Logout unpairs the session's device and removes it from the session store.
 func (m *Manager) Logout(ctx context.Context, session *Session) error {
+	if session.locked.Load() {
+		return errKeysUnavailable // never logged out without its keys
+	}
 	if err := session.Client.Logout(ctx); err != nil {
 		return fmt.Errorf("logout: %w", err)
 	}

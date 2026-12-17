@@ -36,6 +36,12 @@ func askHistory(days uint32) {
 func main() {
 	log := waLog.Stdout("bridge", envOr("LOG_LEVEL", "INFO"), colored())
 
+	// `bridge unseal` writes the sealed keys back in the clear, before a sealer
+	// is removed (devices.go), and exits.
+	if len(os.Args) > 1 && os.Args[1] == "unseal" {
+		os.Exit(runUnseal(context.Background(), log))
+	}
+
 	cfg, err := ConfigFromEnv()
 	if err != nil {
 		log.Errorf("Config: %v", err)
@@ -58,6 +64,7 @@ func main() {
 		log.Errorf("Store: %v", err)
 		os.Exit(1)
 	}
+	st.UseSealer(newSealer(cfg.Sealer))
 
 	manager := NewManager(st, NewOpenBSP(cfg), log)
 	if err := manager.Start(ctx); err != nil {
