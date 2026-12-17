@@ -1040,6 +1040,14 @@ func (m *Manager) completePairing(session *Session, ownJID types.JID) {
 
 	ctx := context.Background()
 
+	if old != nil {
+		// the session keeps the chats it has seen: what the old pairing saw of them is
+		// written first, so that the new rule clears what it ignores of them, and
+		// before the new pairing reads them
+		if err := m.writeChats(old); err != nil {
+			m.log.Errorf("Write the chats %s's replaced pairing saw failed: %v", old.key(), err)
+		}
+	}
 	m.pairedRule(ctx, session, old != nil)
 	if old != nil {
 		// the session keeps its window unless the pairing asked another
@@ -1082,11 +1090,6 @@ const UNLINK_WAIT = 30 * time.Second
 func (m *Manager) replace(ctx context.Context, old, session *Session) {
 	m.log.Infof("Session %s paired again as %s: logging out %s", session.key(), session.DeviceJID, old.DeviceJID)
 	old.stopAwaiting()
-	// the session keeps the chats it has seen: what the old pairing saw of them
-	// is written before the new one reads them
-	if err := m.writeChats(old); err != nil {
-		m.log.Errorf("Write the chats %s's replaced pairing saw failed: %v", old.key(), err)
-	}
 	if !old.sameConsumer(session) {
 		m.postSessionEvent(old, "logged_out", map[string]any{"cause": "replaced"})
 	}

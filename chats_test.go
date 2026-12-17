@@ -232,6 +232,27 @@ func TestARuleThatIgnoresAChatClearsItsActivity(t *testing.T) {
 	}
 }
 
+// A pairing again whose rule ignores a chat clears its activity as a rule written
+// does, what the replaced pairing saw and had not yet written included. Catches the
+// old pairing's records written after the new rule cleared them.
+func TestAPairingAgainThatIgnoresAChatClearsWhatTheOldOneSaw(t *testing.T) {
+	m, _ := pullHarness(t)
+	old := heldSession(t, m, "acme", ownNumber, 1)
+	key := old.key().String()
+	if err := m.store.SaveFilter(context.Background(), key, ruleOf(t, `{"revision": "r1", "mode": "all"}`), nil); err != nil {
+		t.Fatal(err)
+	}
+	handled(t, m, old, textAt(bobJID, "B1", "hola", roomAt)) // kept in memory, not yet written behind
+
+	pairsWithRule(t, m, "acme", ownNumber, 2, ruleOf(t, `{"revision": "r2", "mode": "all", "ignore": ["`+bobJID.User+`"]}`))
+	var last int64
+	var anchorID string
+	if err := m.store.DB.QueryRow(`select last_activity, anchor_id from bridge_chats where session = $1 and chat = $2`,
+		key, bobJID.User).Scan(&last, &anchorID); err != nil || last != 0 || anchorID != "" {
+		t.Errorf("the ignored chat keeps last activity %d and anchor %q from the old pairing (%v)", last, anchorID, err)
+	}
+}
+
 // A pairing's history names the account's chats: each is seen, its anchor kept,
 // and the refused ones announced, even when the pairing asked for no history,
 // whose messages are still not posted. Catches a pairing whose consumer can ask
