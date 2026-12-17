@@ -318,6 +318,7 @@ func readingHarness(t *testing.T) (*Manager, *Session, *batchReceiver) {
 
 	openbsp := NewOpenBSP(&Config{BridgeToken: "t"})
 	m := &Manager{store: st, openbsp: openbsp, outbox: NewOutbox(st.DB, openbsp, waLog.Noop), log: waLog.Noop}
+	t.Cleanup(m.outbox.Close)
 	session := &Session{
 		Client:     whatsmeow.NewClient(device, waLog.Noop),
 		Address:    id.User,

@@ -140,6 +140,7 @@ func sendServer(t *testing.T, st *Store, wire *fakeWire) (*Session, *httptest.Se
 		store: st, openbsp: openbsp, log: waLog.Noop, sessions: map[sessionKey]*Session{},
 		outbox: NewOutbox(st.DB, openbsp, waLog.Noop), stream: NewStream(st.DB, waLog.Noop),
 	}
+	t.Cleanup(m.outbox.Close)
 	m.wire = func(*Session) waWire { return wire }
 	session := &Session{Address: "5491100000000", OrganizationID: "org", Delivery: deliveryPull, receiver: m.stream}
 	m.sessions[session.key()] = session

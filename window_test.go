@@ -119,6 +119,7 @@ func TestAPushSessionsReceiverHearsTheGap(t *testing.T) {
 	// not this test's to change. The 72-hour batch waits its first rung, a second.
 	st := openStore(t, filepath.Join(t.TempDir(), "bridge.db"))
 	o := NewOutbox(st.DB, NewOpenBSP(&Config{BridgeToken: "t"}), waLog.Noop)
+	t.Cleanup(o.Close)
 	var (
 		mu    sync.Mutex
 		posts []string

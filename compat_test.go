@@ -33,6 +33,7 @@ func compatServer(t *testing.T, st *Store, cfg *Config) (*Manager, *httptest.Ser
 	t.Helper()
 	cfg.BridgeToken = "t"
 	m := NewManager(st, NewOpenBSP(cfg), waLog.Noop)
+	t.Cleanup(m.outbox.Close)
 	m.dial = func(_ context.Context, pending *PendingSession, _ string) (*PairingState, error) {
 		pending.mu.Lock()
 		pending.qrCode = "2@made-up"

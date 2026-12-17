@@ -36,6 +36,7 @@ func pullHarness(t *testing.T) (*Manager, *Session) {
 		log:      waLog.Noop,
 		sessions: map[sessionKey]*Session{},
 	}
+	t.Cleanup(m.outbox.Close)
 	session := &Session{Address: "5491100000000", OrganizationID: "org", Delivery: deliveryPull, receiver: m.stream}
 	m.sessions[session.key()] = session
 	return m, session

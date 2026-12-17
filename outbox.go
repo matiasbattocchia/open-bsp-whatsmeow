@@ -31,8 +31,14 @@ type Outbox struct {
 	openbsp *OpenBSP
 	log     waLog.Logger
 
-	mu    sync.Mutex
-	lanes map[string]chan struct{} // by session key
+	mu     sync.Mutex
+	lanes  map[string]chan struct{} // by session key
+	closed bool
+
+	// Closed by Close: every lane returns at its next look. running counts the
+	// lanes still going.
+	done    chan struct{}
+	running sync.WaitGroup
 }
 
 // DELIVERY_BACKOFF is the wait before post number N+1 of a row, by posts already failed;
@@ -74,7 +80,23 @@ func NewOutbox(db *sql.DB, openbsp *OpenBSP, log waLog.Logger) *Outbox {
 		openbsp: openbsp,
 		log:     log,
 		lanes:   make(map[string]chan struct{}),
+		done:    make(chan struct{}),
 	}
+}
+
+// Close stops every lane and returns once each has: a post under way finishes
+// first, and what is still owed stays in bridge_outbox for the next Start. A batch
+// delivered after it is kept, not posted. Without it a lane outlives its outbox,
+// retrying against a store and a receiver that may be gone, and reading the
+// delivery knobs while whoever made the outbox goes on to change them.
+func (o *Outbox) Close() {
+	o.mu.Lock()
+	if !o.closed {
+		o.closed = true
+		close(o.done)
+	}
+	o.mu.Unlock()
+	o.running.Wait()
 }
 
 // Start resumes every lane a previous process left rows in.
@@ -157,13 +179,18 @@ func (o *Outbox) QueueWord(session *Session, word SessionEvent) error {
 
 // wake tells session's lane there is a row, starting the lane if it has none. The
 // signal is a one-slot buffer: a lane busy posting finds it on its next look, and
-// any number of wakes meanwhile are the one look.
+// any number of wakes meanwhile are the one look. A closed outbox starts none.
 func (o *Outbox) wake(session string) {
 	o.mu.Lock()
+	if o.closed {
+		o.mu.Unlock()
+		return
+	}
 	lane, ok := o.lanes[session]
 	if !ok {
 		lane = make(chan struct{}, 1)
 		o.lanes[session] = lane
+		o.running.Add(1)
 		go o.drain(session, lane)
 	}
 	o.mu.Unlock()
@@ -339,22 +366,32 @@ func (o *Outbox) remove(id int64) error {
 }
 
 // drain is session's lane: post the oldest due row and settle it, repeat; with none
-// due, wait for a wake or the soonest retry.
+// due, wait for a wake or the soonest retry. It returns once the outbox closes.
 func (o *Outbox) drain(session string, lane <-chan struct{}) {
+	defer o.running.Done()
 	retries := make(map[int64]*retry)
 	readFailed := 0
 
 	for {
+		select {
+		case <-o.done:
+			return
+		default:
+		}
 		row, wait, err := o.due(session, retries)
 		if err != nil {
 			o.log.Errorf("Read outbox for %s failed: %v", session, err)
-			time.Sleep(deliveryWait(readFailed))
+			if !awaitWake(o.done, nil, deliveryWait(readFailed)) {
+				return
+			}
 			readFailed++
 			continue
 		}
 		readFailed = 0
 		if row == nil {
-			awaitWake(lane, wait)
+			if !awaitWake(o.done, lane, wait) {
+				return
+			}
 			continue
 		}
 
@@ -418,17 +455,21 @@ func (o *Outbox) drain(session string, lane <-chan struct{}) {
 }
 
 // awaitWake returns on a wake, or once wait is over; a negative wait is a wake alone.
-func awaitWake(lane <-chan struct{}, wait time.Duration) {
-	if wait < 0 {
-		<-lane
-		return
+// It answers false when done closes first.
+func awaitWake(done, lane <-chan struct{}, wait time.Duration) bool {
+	var over <-chan time.Time
+	if wait >= 0 {
+		timer := time.NewTimer(wait)
+		defer timer.Stop()
+		over = timer.C
 	}
-	timer := time.NewTimer(wait)
-	defer timer.Stop()
 	select {
+	case <-done:
+		return false
 	case <-lane:
-	case <-timer.C:
+	case <-over:
 	}
+	return true
 }
 
 func deliveryWait(failed int) time.Duration {

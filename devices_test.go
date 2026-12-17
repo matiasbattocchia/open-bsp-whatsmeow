@@ -29,6 +29,7 @@ func startedBridge(t *testing.T, path string, sealer Sealer, retry time.Duration
 	st := openStore(t, path)
 	st.UseSealer(sealer)
 	m := NewManager(st, NewOpenBSP(&Config{BridgeToken: "t"}), waLog.Noop)
+	t.Cleanup(m.outbox.Close)
 	var dials atomic.Int32
 	m.connect = func(*Session) error { dials.Add(1); return nil }
 	m.keysRetry = retry

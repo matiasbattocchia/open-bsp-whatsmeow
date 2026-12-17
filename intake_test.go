@@ -42,6 +42,7 @@ func restarted(t *testing.T, m *Manager, mapping SessionMapping) (*Manager, *Ses
 		store: m.store, openbsp: m.openbsp, log: waLog.Noop, sessions: map[sessionKey]*Session{},
 		outbox: NewOutbox(m.store.DB, m.openbsp, waLog.Noop), stream: NewStream(m.store.DB, waLog.Noop),
 	}
+	t.Cleanup(next.outbox.Close)
 	device, err := m.store.Container.GetDevice(context.Background(), types.NewADJID(ownNumber, 0, 1))
 	if err != nil || device == nil {
 		t.Fatalf("GetDevice: %v %v", device, err)

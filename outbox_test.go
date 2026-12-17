@@ -67,7 +67,9 @@ func testOutbox(t *testing.T) (*Outbox, *Store) {
 		t.Fatalf("OpenStore: %v", err)
 	}
 	t.Cleanup(func() { st.DB.Close() })
-	return NewOutbox(st.DB, NewOpenBSP(&Config{BridgeToken: "t"}), waLog.Noop), st
+	o := NewOutbox(st.DB, NewOpenBSP(&Config{BridgeToken: "t"}), waLog.Noop)
+	t.Cleanup(o.Close) // before the knobs are put back and the store closes
+	return o, st
 }
 
 func sessionFor(o *Outbox, r *scriptedReceiver) *Session {
@@ -199,11 +201,47 @@ func TestOutboxResumesAfterRestart(t *testing.T) {
 	}
 
 	restarted := NewOutbox(st.DB, o.openbsp, waLog.Noop)
+	t.Cleanup(restarted.Close)
 	if err := restarted.Start(context.Background()); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
 
 	assertPosts(t, waitFor(t, st, r, 1), "left-behind")
+}
+
+// A lane retrying a batch its receiver cannot take stops when its outbox closes,
+// and the batch stays owed, as does one delivered after. A lane that never stopped
+// outlived the test that started it, retrying against a closed store and receiver
+// and reading DELIVERY_BACKOFF and DELIVERY_WINDOW while later tests set them,
+// which -race reported as a data race.
+func TestAClosedOutboxStopsItsLanes(t *testing.T) {
+	o, st := testOutbox(t)
+	r := newScriptedReceiver(t)
+	r.always = map[string]int{"held": http.StatusServiceUnavailable}
+	session := sessionFor(o, r)
+	_ = o.Deliver(session, batchOf("held"))
+	for deadline := time.Now().Add(5 * time.Second); len(r.received()) < 2; time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("the lane never retried: %v", r.received())
+		}
+	}
+
+	closed := make(chan struct{})
+	go func() {
+		o.Close()
+		close(closed)
+	}()
+	select {
+	case <-closed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Close did not return: a lane is still running")
+	}
+
+	_ = o.Deliver(session, batchOf("after"))
+	var owed int
+	if err := st.DB.QueryRow(`select count(*) from bridge_outbox`).Scan(&owed); err != nil || owed != 2 {
+		t.Errorf("after Close the outbox owes %d batch(es) (%v), want the held one and the one delivered after", owed, err)
+	}
 }
 
 func TestDeliveryVerdict(t *testing.T) {
