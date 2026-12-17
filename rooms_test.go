@@ -145,10 +145,15 @@ func TestFavoriteChanges(t *testing.T) {
 			},
 		}
 	}
-	if rooms := favoriteChanges(session, list(anaJID)); len(rooms) != 0 {
+	changes := func(v *events.AppState) []WebhookRoom { // as the handler does, once they are written
+		rooms, kept := favoriteChanges(session, v)
+		session.rooms.keepFavorites(kept)
+		return rooms
+	}
+	if rooms := changes(list(anaJID)); len(rooms) != 0 {
 		t.Errorf("the first list is the baseline: %+v", rooms)
 	}
-	rooms := favoriteChanges(session, list(groupID))
+	rooms := changes(list(groupID))
 	if len(rooms) != 2 {
 		t.Fatalf("one on, one off: %+v", rooms)
 	}
@@ -166,7 +171,7 @@ func TestFavoriteChanges(t *testing.T) {
 			t.Errorf("unexpected chat: %+v", room)
 		}
 	}
-	if rooms := favoriteChanges(session, list(groupID)); len(rooms) != 0 {
+	if rooms := changes(list(groupID)); len(rooms) != 0 {
 		t.Errorf("the same list moves nothing: %+v", rooms)
 	}
 }
@@ -255,6 +260,7 @@ func TestCallChange(t *testing.T) {
 	if !ok || *room.Call != (roomCall{State: "rejected", Kind: "audio"}) || room.By.Address != "5491100000001" {
 		t.Errorf("rejected: %+v", room.Call)
 	}
+	session.rooms.hangUp("c3") // as the handler does, once the line is written
 	if _, ok := callChange(session, &events.CallTerminate{BasicCallMeta: meta("c3", roomAt)}); ok {
 		t.Error("a rejected call's end says nothing more")
 	}

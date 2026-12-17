@@ -178,11 +178,14 @@ func viewChat(evt any) (types.JID, bool) {
 }
 
 // favoriteChanges reads the favorites mutation, which carries the whole list:
-// each chat that came onto it or left it since the last one is a line. The first
-// list a process sees has nothing to compare with and only sets the baseline.
-func favoriteChanges(session *Session, v *events.AppState) []WebhookRoom {
+// each chat that came onto it or left it since the last one kept is a line. The
+// first list a process sees has nothing to compare with and only sets the
+// baseline. It answers the list too, which the handler keeps (keepFavorites) once
+// the lines are written: lines that do not write are said again by the mutation
+// tried again.
+func favoriteChanges(session *Session, v *events.AppState) (rooms []WebhookRoom, list map[string]bool) {
 	if len(v.Index) < 1 || v.Index[0] != appstate.IndexFavorites || v.GetFavoritesAction() == nil {
-		return nil
+		return nil, nil
 	}
 	now := map[string]bool{}
 	for _, favorite := range v.GetFavoritesAction().GetFavorites() {
@@ -194,12 +197,11 @@ func favoriteChanges(session *Session, v *events.AppState) []WebhookRoom {
 			now[address] = true
 		}
 	}
-	before, known := session.rooms.swapFavorites(now)
+	before, known := session.rooms.keptFavorites()
 	if !known {
-		return nil
+		return nil, now
 	}
 	at := changedAt(time.UnixMilli(v.GetTimestamp())).Format(time.RFC3339)
-	var rooms []WebhookRoom
 	for address := range now {
 		if !before[address] {
 			rooms = append(rooms, WebhookRoom{Address: address, View: &roomView{Favorite: new(true)}, Timestamp: at})
@@ -210,7 +212,7 @@ func favoriteChanges(session *Session, v *events.AppState) []WebhookRoom {
 			rooms = append(rooms, WebhookRoom{Address: address, View: &roomView{Favorite: new(false)}, Timestamp: at})
 		}
 	}
-	return rooms
+	return rooms, now
 }
 
 // blockChanges is a line in the direct chat of each contact the account blocked
@@ -329,7 +331,9 @@ func callChat(session *Session, meta types.BasicCallMeta) string {
 // when it has one: ended, with how long it lasted from its answer; missed, when
 // nobody answered; rejected; or a group call started, which rings nobody here
 // and is said when it is offered. ok is false while a call is still ringing,
-// and for the end of a call this process never saw offered.
+// and for the end of a call this process never saw offered. A call that ended is
+// remembered until the handler hangs it up (callEnded), once its line is
+// written, so a line tried again finds it.
 func callChange(session *Session, evt any) (room WebhookRoom, ok bool) {
 	memory := &session.rooms
 	switch v := evt.(type) {
@@ -345,7 +349,7 @@ func callChange(session *Session, evt any) (room WebhookRoom, ok bool) {
 		memory.answer(v.CallID, v.Timestamp)
 		return room, false
 	case *events.CallTerminate:
-		call, known := memory.hangUp(v.CallID)
+		call, known := memory.call(v.CallID)
 		if !known {
 			return room, false
 		}
@@ -361,7 +365,7 @@ func callChange(session *Session, evt any) (room WebhookRoom, ok bool) {
 			Timestamp: changedAt(v.Timestamp).Format(time.RFC3339),
 		}, true
 	case *events.CallReject:
-		call, known := memory.hangUp(v.CallID)
+		call, known := memory.call(v.CallID)
 		if !known {
 			call.chat = callChat(session, v.BasicCallMeta)
 		}
@@ -382,6 +386,43 @@ func callChange(session *Session, evt any) (room WebhookRoom, ok bool) {
 		}, true
 	}
 	return room, false
+}
+
+// callEnded is the id of the call an event ends, "" for one that ends none.
+func callEnded(evt any) string {
+	switch v := evt.(type) {
+	case *events.CallTerminate:
+		return v.CallID
+	case *events.CallReject:
+		return v.CallID
+	}
+	return ""
+}
+
+// roomLines is the room lines a call, a change to the account's view of a chat
+// or a block says, as the handler shapes them before it judges them, changing
+// nothing: what is lost when they do not write.
+func roomLines(session *Session, evt any) []WebhookRoom {
+	switch v := evt.(type) {
+	case *events.Blocklist:
+		return blockChanges(session, v)
+	case *events.CallOffer, *events.CallAccept:
+		return nil // a call ringing is no line, and ringing it again changes nothing
+	case *events.CallTerminate, *events.CallReject, *events.CallOfferNotice:
+		if room, ok := callChange(session, v); ok {
+			return []WebhookRoom{room}
+		}
+		return nil
+	}
+	var rooms []WebhookRoom
+	if room, ok := viewChange(session, evt); ok {
+		rooms = append(rooms, room)
+	}
+	if v, ok := evt.(*events.AppState); ok {
+		favorites, _ := favoriteChanges(session, v)
+		rooms = append(rooms, favorites...)
+	}
+	return rooms
 }
 
 // historyView is the view a chat already had when the account was linked, read
@@ -485,12 +526,18 @@ func (r *roomMemory) answer(id string, at time.Time) {
 	}
 }
 
-func (r *roomMemory) hangUp(id string) (ringing, bool) {
+// call is a call offered and not yet hung up.
+func (r *roomMemory) call(id string) (ringing, bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	call, ok := r.calls[id]
-	delete(r.calls, id)
 	return call, ok
+}
+
+func (r *roomMemory) hangUp(id string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	delete(r.calls, id)
 }
 
 // noteLabel keeps a label's name, or forgets a deleted one; labelName answers
@@ -518,12 +565,19 @@ func (r *roomMemory) labelName(id string) string {
 	return id
 }
 
-// swapFavorites keeps the favorites list now and answers the one before it;
-// known is false when there was none.
-func (r *roomMemory) swapFavorites(now map[string]bool) (before map[string]bool, known bool) {
+// keptFavorites is the favorites list last kept; known is false when there was
+// none. keepFavorites keeps a list, nil keeping none.
+func (r *roomMemory) keptFavorites() (list map[string]bool, known bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	before, known = r.favorites, r.favorites != nil
-	r.favorites = now
-	return before, known
+	return r.favorites, r.favorites != nil
+}
+
+func (r *roomMemory) keepFavorites(list map[string]bool) {
+	if list == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.favorites = list
 }

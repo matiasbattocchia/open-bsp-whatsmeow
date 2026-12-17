@@ -14,6 +14,7 @@ import (
 	"go.mau.fi/whatsmeow/proto/waCommon"
 	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/proto/waHistorySync"
+	"go.mau.fi/whatsmeow/proto/waSyncAction"
 	"go.mau.fi/whatsmeow/proto/waWeb"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
@@ -370,6 +371,52 @@ func TestAReceiptNotWrittenIsTriedAgainThenSaidWithAGap(t *testing.T) {
 	if gap := gapOf(t, items[0]); gap["cause"] != gapIntake || gap["count"] != float64(2) ||
 		!strings.Contains(string(items[0].Body), `"chats":["`+anaJID.User+`"]`) {
 		t.Errorf("the gap says %s", items[0].Body)
+	}
+}
+
+// A call, a change to the account's view of a chat and a block are acknowledged
+// to WhatsApp whatever the handler answers, as a receipt is: a line whose write
+// fails is tried again in the process, the ended call still remembered for it,
+// and one that never writes is said with a gap naming its chat. Catches these
+// lines lost in silence, and a call forgotten before its line is written.
+func TestACallViewOrBlockLineNotWrittenIsTriedAgainThenSaidWithAGap(t *testing.T) {
+	m, session, _ := intakeHarness(t)
+	m.ackedRetry = []time.Duration{time.Millisecond, time.Millisecond}
+	key := session.key().String()
+	call := func(id string) (offer, end *types.BasicCallMeta) {
+		meta := types.BasicCallMeta{From: anaJID, CallCreator: anaJID, CallID: id, Timestamp: roomAt}
+		ended := meta
+		ended.Timestamp = roomAt.Add(30 * time.Second)
+		return &meta, &ended
+	}
+
+	offer, end := call("c1")
+	handled(t, m, session, &events.CallOffer{BasicCallMeta: *offer})
+	restore := failInserts(t, m.store, "")
+	m.log = warnHook{Logger: waLog.Noop, warned: func(string) { restore(); restore = func() {} }}
+	handled(t, m, session, &events.CallTerminate{BasicCallMeta: *end})
+	items := readStream(t, m.stream, key, "", 0)
+	var batch WebhookBatch
+	if len(items) != 1 || json.Unmarshal(items[0].Body, &batch) != nil || len(batch.Rooms) != 1 ||
+		batch.Rooms[0].Call == nil || batch.Rooms[0].Call.State != "missed" {
+		t.Fatalf("a call's line the store took on its second try left %+v", items)
+	}
+
+	m.log = waLog.Noop
+	failInserts(t, m.store, `"rooms"`)
+	offer, end = call("c2")
+	handled(t, m, session, &events.CallOffer{BasicCallMeta: *offer}, &events.CallTerminate{BasicCallMeta: *end},
+		&events.Archive{JID: bobJID, Timestamp: roomAt, Action: &waSyncAction.ArchiveChatAction{Archived: proto.Bool(true)}},
+		&events.Blocklist{Changes: []events.BlocklistChange{{JID: bobJID, Action: events.BlocklistChangeActionBlock}}})
+	items = readStream(t, m.stream, key, items[0].Cursor, 0)
+	if len(items) != 3 {
+		t.Fatalf("a call, a view and a block never written left %d item(s), want a gap each", len(items))
+	}
+	for i, chat := range []string{anaJID.User, bobJID.User, bobJID.User} {
+		if gap := gapOf(t, items[i]); gap["cause"] != gapIntake || gap["count"] != float64(1) ||
+			!strings.Contains(string(items[i].Body), `"chats":["`+chat+`"]`) {
+			t.Errorf("gap %d says %s, want %s's line", i, items[i].Body, chat)
+		}
 	}
 }
 

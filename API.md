@@ -891,8 +891,9 @@ the platform it has the event only after the item is written; until the
 consumer acknowledges it, or the window evicts it with a `gap`, it is owed.
 
 What the platform takes as delivered on receipt, before the bridge has written
-it, is not owed again: WhatsApp's receipts and a group's notifications (its
-change, the account joining it, its picture). A write of one that fails is
+it, is not owed again: WhatsApp's receipts, a group's notifications (its
+change, the account joining it, its picture), calls, the account's own view of
+its chats (app state) and its blocklist. A write of one that fails is
 tried again in the bridge, briefly; one still not written is reported by an
 `intake` gap naming its chat and how many lines were lost, never lost in
 silence.
@@ -901,7 +902,7 @@ silence.
 |---|---|---|
 | Where intake is | A message decrypted | An update applied |
 | What holds it until it is written | whatsmeow's decrypted-event buffer: the plaintext waits in the store, for seconds, until the bridge's handler reports it written. A failed write leaves it there, and the platform's redelivery replays it: the session reconnects once the store takes writes again, so it comes then. | The update state (pts, qts, seq, a channel's pts), stored only after the handler. The handler retries its write until it lands, and never fails. |
-| Acknowledged on receipt | Receipts, a group's notifications: retried, then an `intake` gap | Nothing |
+| Acknowledged on receipt | Receipts, a group's notifications, calls, app state, the blocklist: retried, then an `intake` gap | Nothing |
 | Held in memory only | Nothing: a reconnect's offline queue is held in the store | Nothing |
 | Plaintext at rest | Seconds, in the buffer, on the bridge's disk | None outside the stream |
 

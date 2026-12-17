@@ -223,8 +223,12 @@ func (m *Manager) handle(session *Session, evt any) error {
 			return err
 		}
 		// the whole list is the baseline, refused chats in it too; only the lines
-		// are judged
-		return m.postAdmitted(session, false, favoriteChanges(session, v)...)
+		// are judged, and the list is kept once they are written
+		rooms, list := favoriteChanges(session, v)
+		if err := m.postAdmitted(session, false, rooms...); err != nil {
+			return err
+		}
+		session.rooms.keepFavorites(list)
 
 	case *events.Blocklist:
 		if v.Action == events.BlocklistActionModify {
@@ -235,9 +239,15 @@ func (m *Manager) handle(session *Session, evt any) error {
 	case *events.CallOffer, *events.CallAccept, *events.CallTerminate,
 		*events.CallReject, *events.CallOfferNotice:
 		// a call rings and ends in different events, so each is followed whatever
-		// the rule says of its chat; only its line is judged
+		// the rule says of its chat; only its line is judged, and the call is hung
+		// up once its line is written
 		if change, ok := callChange(session, v); ok {
-			return m.postAdmitted(session, true, change)
+			if err := m.postAdmitted(session, true, change); err != nil {
+				return err
+			}
+		}
+		if id := callEnded(v); id != "" {
+			session.rooms.hangUp(id)
 		}
 	}
 	return nil

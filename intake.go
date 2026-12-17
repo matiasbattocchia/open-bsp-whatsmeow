@@ -197,14 +197,16 @@ func (m *Manager) handled(session *Session, evt any) bool {
 
 // ACKED_RETRY is the wait before each try again of an event WhatsApp was told
 // of before the handler ran: a receipt, a group's notification (its change, the
-// account joining it, its picture). Nothing brings one back once the handler
-// gives up, so it is tried again here, briefly, on the event loop.
+// account joining it, its picture), a call, a change to the account's view of a
+// chat (app state) and a block. Nothing brings one back once the handler gives
+// up, so it is tried again here, briefly, on the event loop.
 var ACKED_RETRY = []time.Duration{100 * time.Millisecond, 500 * time.Millisecond, 2 * time.Second}
 
-// ackedBefore answers whether whatsmeow acknowledges evt to WhatsApp before the
-// handler runs (it acknowledges a receipt and a notification on arrival, unless
-// SynchronousAck), and what its loss would be: when it happened, how many lines,
-// in which chat.
+// ackedBefore answers whether whatsmeow acknowledges evt to WhatsApp whatever
+// the handler answers (a receipt and a notification on arrival, unless
+// SynchronousAck; a call on arrival; app state once its patches are fetched, and
+// a blocklist, the handler's answer unread), and what its loss would be: when it
+// happened, how many lines, in which chats.
 func ackedBefore(session *Session, evt any) (lost loss, acked bool) {
 	var (
 		at    time.Time
@@ -224,6 +226,10 @@ func ackedBefore(session *Session, evt any) (lost loss, acked bool) {
 			return lost, false // a person's: a profile read again, no line of any chat
 		}
 		at, chat = v.Timestamp, v.JID.ToNonAD().String()
+	case *events.CallOffer, *events.CallAccept, *events.CallTerminate, *events.CallReject, *events.CallOfferNotice,
+		*events.Blocklist, *events.AppState, *events.Archive, *events.Mute, *events.Pin, *events.MarkChatAsRead,
+		*events.ClearChat, *events.DeleteChat, *events.LabelAssociationChat, *events.Star:
+		return roomLoss(session, evt), true
 	default:
 		return lost, false
 	}
@@ -234,6 +240,29 @@ func ackedBefore(session *Session, evt any) (lost loss, acked bool) {
 	}
 	lost.chat(chat)
 	return lost, true
+}
+
+// roomLoss is the loss of the room lines evt says: each in its chat, at its
+// time. Lines that do not even shape may be in any chat.
+func roomLoss(session *Session, evt any) (lost loss) {
+	defer func() {
+		if recover() != nil {
+			now := changedAt(time.Time{})
+			lost = loss{from: now, to: now, count: 1, anyChat: true}
+		}
+	}()
+	for _, room := range roomLines(session, evt) {
+		at, _ := time.Parse(time.RFC3339, room.Timestamp)
+		at = changedAt(at)
+		lost.span(at, at)
+		lost.count++
+		lost.chat(room.Address)
+	}
+	if lost.count == 0 {
+		now := changedAt(time.Time{})
+		lost.span(now, now)
+	}
+	return lost
 }
 
 // conversationOf is the chat a receipt or a message names, "" when even that
