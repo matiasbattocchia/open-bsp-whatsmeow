@@ -761,13 +761,15 @@ consumer sees of a change afterwards is the chat's own room line.
 ### What the bridge reads by itself
 
 Both bridges read these with no call from the consumer, for admitted chats
-only:
+only, except the list of the account's groups, which the filter judges every
+group's size by:
 
 | Read | When | WhatsApp | Telegram |
 |---|---|---|---|
 | A person's profile, onto the contacts feed | First meeting (their message, or the account's own to them); when the platform says their picture or about changed | yes, 20 people every 10 s | yes, spaced per account |
 | The account's own profile, as the `profile` word | On connect, daily, on change | yes | yes |
 | A group's facts, stamped on its lines | First line in a process; after a change | yes | yes; a channel's count at most daily |
+| Every group the account is in, with its member count, so the filter knows group sizes from the start | On connect, at most daily | yes | none |
 | Channel roles | A channel's first post | yes | yes |
 | Names of peers an update cites by id alone | On the update | none | yes |
 | A reaction's full list of reactors | When the platform sends counts only | none | yes |

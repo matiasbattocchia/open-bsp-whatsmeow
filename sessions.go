@@ -91,11 +91,11 @@ type Session struct {
 	rooms roomMemory
 
 	// A group's facts (groupFacts), kept from its last read until WhatsApp
-	// announces a change to it. groupsRead is the account's groups read whole
-	// once, for the history import.
-	factsMu    sync.Mutex
-	facts      map[string]groupFacts
-	groupsRead sync.Once
+	// announces a change to it. joined is the account's groups read whole, at
+	// connect and daily since (groups.go).
+	factsMu sync.Mutex
+	facts   map[string]groupFacts
+	joined  joinedGroups
 
 	// The channels the account has been seen in, and whether it runs each
 	// (channels.go), kept from WhatsApp's answer until it says the account left.

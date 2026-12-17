@@ -18,6 +18,20 @@ type waWire interface {
 	GetProfilePictureInfo(ctx context.Context, jid types.JID, params *whatsmeow.GetProfilePictureParams) (*types.ProfilePictureInfo, error)
 	SendMessage(ctx context.Context, to types.JID, message *waE2E.Message, extra ...whatsmeow.SendRequestExtra) (whatsmeow.SendResponse, error)
 	Download(ctx context.Context, msg whatsmeow.DownloadableMessage) ([]byte, error)
+
+	// the account's groups, read whole (groups.go)
+	GetJoinedGroups(ctx context.Context) ([]*types.GroupInfo, error)
+}
+
+// hasWire is whether the session has a way to WhatsApp at all: a test's, or a
+// client of its own.
+func (m *Manager) hasWire(session *Session) bool {
+	return m.wire != nil || session.Client != nil
+}
+
+// linked is whether the session has its link to WhatsApp now.
+func (m *Manager) linked(session *Session) bool {
+	return m.hasWire(session) && m.wireOf(session).IsConnected()
 }
 
 // askOnWhatsApp is IsOnWhatsApp over the session's wire, within the account's

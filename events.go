@@ -38,10 +38,14 @@ func (m *Manager) handle(session *Session, evt any) error {
 
 	case *events.Connected:
 		if session.Address != "" {
+			// first, so that what is judged from here on waits for the sizes of the
+			// account's groups, read whole now (groups.go)
+			m.watchGroups(session)
 			m.postLinkState(session, "connected")
 			session.online.reassert(time.Now())
 		} else if session.Client.Store.ID != nil {
 			m.completePairing(session, *session.Client.Store.ID)
+			m.watchGroups(session)
 		}
 		if session.Address != "" {
 			m.watchOwnProfile(session)

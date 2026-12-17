@@ -26,6 +26,9 @@ type fakeWire struct {
 	picture    func(types.JID, *whatsmeow.GetProfilePictureParams) (*types.ProfilePictureInfo, error)
 	send       func(types.JID, *waE2E.Message, whatsmeow.SendRequestExtra) (whatsmeow.SendResponse, error)
 	download   func(whatsmeow.DownloadableMessage) ([]byte, error)
+
+	// the account's groups, read whole (joined_test.go)
+	joined func() ([]*types.GroupInfo, error)
 }
 
 func (f *fakeWire) Download(_ context.Context, msg whatsmeow.DownloadableMessage) ([]byte, error) {

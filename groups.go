@@ -8,6 +8,8 @@ import (
 	"net/http"
 	"sort"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"go.mau.fi/whatsmeow"
@@ -220,19 +222,208 @@ func listGroups(session *Session, list func(context.Context) ([]*types.GroupInfo
 	return groups, nil
 }
 
-// readGroups is readAllGroups over the session's own connection, once a
-// process: a group joined since is read on its own by its first line.
-func (m *Manager) readGroups(session *Session) {
-	if session.Client == nil {
+// The account's groups are read whole as its session connects, and again once a
+// GROUPS_EVERY at most, so that every group's facts are known from the start:
+// watch_only judges a group by its member count, and a group of unknown size
+// passes it until its first line has it read. What is judged while the read is
+// in flight waits for it (awaitGroups). The read is one of the account's calls
+// for groups (limits.go); one that fails, or is refused for a flood, leaves the
+// facts to be read a group at a time, as each group's first line does, and is
+// tried again on the next connect, or within GROUPS_TICK. A group joined since
+// is read on its own by its first line.
+const (
+	GROUPS_EVERY = 24 * time.Hour
+	GROUPS_TICK  = time.Hour
+)
+
+// joinedGroups is the account's groups as last read whole: when, which, and
+// the read in flight.
+type joinedGroups struct {
+	mu sync.Mutex
+	// When the last read that answered was made; zero when none has in this
+	// process.
+	readAt time.Time
+	// The groups it named, by address, and those made since, less those left
+	// through the bridge; a community itself is no chat, and is left out.
+	groups map[string]bool
+	// Why the last read failed, and when; nil once one answers.
+	err      error
+	failedAt time.Time
+	// Closed as the read in flight ends; nil when none runs.
+	running chan struct{}
+	// The session is read daily (watchGroups).
+	watching atomic.Bool
+}
+
+// note keeps that the account is in a group, or no longer is, as a write
+// through the bridge says.
+func (j *joinedGroups) note(address string, in bool) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if in {
+		if j.groups == nil {
+			j.groups = map[string]bool{}
+		}
+		j.groups[address] = true
+	} else {
+		delete(j.groups, address)
+	}
+}
+
+// watchGroups reads the account's groups as its session connects, unless they
+// were read within GROUPS_EVERY, and from then on whenever they are due, for as
+// long as the session is the manager's. A session is watched once, however
+// often it reconnects. Nothing here waits for the read: a connect is never held
+// up by it.
+func (m *Manager) watchGroups(session *Session) {
+	if session.Address == "" {
 		return
 	}
-	session.groupsRead.Do(func() {
-		_, err := readAllGroups(session, session.Client.GetJoinedGroups, session.Client.GetGroupInfo)
-		if err != nil {
-			m.log.Warnf("Reading the groups of %s failed: %v — the history import goes without their facts",
-				session.Address, err)
+	m.beginGroupsRead(session)
+	if !session.joined.watching.CompareAndSwap(false, true) {
+		return
+	}
+	go func() {
+		ticker := time.NewTicker(GROUPS_TICK)
+		defer ticker.Stop()
+		for range ticker.C {
+			if !m.holds(session) {
+				return
+			}
+			if m.linked(session) {
+				m.beginGroupsRead(session)
+			}
 		}
+	}()
+}
+
+// beginGroupsRead starts a read of the account's groups whole, unless one is in
+// flight or one answered within GROUPS_EVERY, and answers the end of the read in
+// flight, nil when none runs. The read is in flight as this returns, so that
+// what is judged after waits for it.
+func (m *Manager) beginGroupsRead(session *Session) <-chan struct{} {
+	j := &session.joined
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if j.running != nil {
+		return j.running
+	}
+	if !m.hasWire(session) || (!j.readAt.IsZero() && m.now().Sub(j.readAt) < GROUPS_EVERY) {
+		return nil
+	}
+	done := make(chan struct{})
+	j.running = done
+	go func() {
+		infos, err := m.readJoinedGroups(session)
+		j.mu.Lock()
+		defer j.mu.Unlock()
+		j.running, j.err = nil, err
+		if err != nil {
+			j.failedAt = m.now()
+		} else {
+			j.readAt, j.failedAt = m.now(), time.Time{}
+			j.groups = make(map[string]bool, len(infos))
+			for _, info := range infos {
+				if info != nil && !info.IsParent {
+					j.groups[info.JID.ToNonAD().String()] = true
+				}
+			}
+		}
+		close(done)
+	}()
+	return done
+}
+
+// readJoinedGroups is readAllGroups over the session's wire, within the
+// account's limit for groups.
+func (m *Manager) readJoinedGroups(session *Session) ([]*types.GroupInfo, error) {
+	wire := m.wireOf(session)
+	var infos []*types.GroupInfo
+	err := m.limited(context.Background(), session, familyGroups, 0, func() (err error) {
+		infos, err = readAllGroups(session, wire.GetJoinedGroups, wire.GetGroupInfo)
+		return err
 	})
+	if err != nil {
+		m.log.Warnf("Reading the groups of %s failed: %v — their facts are read a group at a time", session.key(), err)
+	}
+	return infos, err
+}
+
+// awaitGroups waits for a read of the account's groups in flight, at most
+// GROUP_READ, and answers whether one ended: a group whose size is on its way is
+// judged by it, rather than passed for being of unknown size.
+func (m *Manager) awaitGroups(session *Session) bool {
+	j := &session.joined
+	j.mu.Lock()
+	running := j.running
+	j.mu.Unlock()
+	if running == nil {
+		return false
+	}
+	timer := time.NewTimer(GROUP_READ)
+	defer timer.Stop()
+	select {
+	case <-running:
+		return true
+	case <-timer.C:
+		return false
+	}
+}
+
+// joinedOf is the groups the account is in, as last read whole. When no read
+// has answered in this process, one is made now, or the one in flight waited
+// for, which needs the session's link; its failure is the answer's.
+func (m *Manager) joinedOf(ctx context.Context, session *Session) ([]string, error) {
+	j := &session.joined
+	for tried := false; ; tried = true {
+		j.mu.Lock()
+		if !j.readAt.IsZero() {
+			groups := make([]string, 0, len(j.groups))
+			for address := range j.groups {
+				groups = append(groups, address)
+			}
+			j.mu.Unlock()
+			return groups, nil
+		}
+		err := j.err
+		j.mu.Unlock()
+		switch {
+		case tried && err != nil:
+			return nil, err
+		case tried:
+			return nil, errors.New("the account's groups were not read")
+		case !m.linked(session):
+			return nil, errNotLinked
+		}
+		if done := m.beginGroupsRead(session); done != nil {
+			select {
+			case <-done:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+	}
+}
+
+// errNotLinked is a session with no link to WhatsApp right now.
+var errNotLinked = errors.New("session not connected")
+
+// readGroups has the account's groups read whole before the history import,
+// which stamps their facts on every message it imports: the read in flight is
+// waited for, or one made now unless one answered within GROUPS_EVERY, or one
+// failed within GROUPS_TICK. A pairing's history comes in many syncs, and a read
+// that failed for one would only fail again for the next.
+func (m *Manager) readGroups(session *Session) {
+	j := &session.joined
+	j.mu.Lock()
+	failed := j.running == nil && !j.failedAt.IsZero() && m.now().Sub(j.failedAt) < GROUPS_TICK
+	j.mu.Unlock()
+	if failed {
+		return
+	}
+	if done := m.beginGroupsRead(session); done != nil {
+		<-done
+	}
 }
 
 // stampGroup puts a group's facts on a message bound for the feed.

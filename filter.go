@@ -377,7 +377,17 @@ func (m *Manager) judgeChat(session *Session, chat, alt types.JID, line itemLine
 	if err != nil {
 		return refuseMode, err
 	}
-	return rule.admit(item), nil
+	verdict := rule.admit(item)
+	// a group of unknown size, passed for it, is judged by its size once the
+	// account's groups read whole in flight have it (groups.go)
+	if verdict == admitMode && item.kind == chatGroup && item.line != lineMembership && item.members == 0 &&
+		rule.WatchOnly.MinMembers > 0 && m.awaitGroups(session) {
+		if facts, ok := session.cachedGroup(chat.ToNonAD().String()); ok {
+			item.members = facts.members
+			verdict = rule.admit(item)
+		}
+	}
+	return verdict, nil
 }
 
 // createFilters makes the table each session's rule is kept in, under the session's

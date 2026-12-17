@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -531,5 +532,38 @@ func TestWithNoRequestNoOnDemandHistoryIsPosted(t *testing.T) {
 	items := readStream(t, m.stream, session.key().String(), "", 0)
 	if len(items) != 1 || strings.Contains(string(items[0].Body), `"request"`) || !strings.Contains(string(items[0].Body), ".H1") {
 		t.Errorf("with no request the stream holds %d item(s), want the pairing's batch alone: %s", len(items), items)
+	}
+}
+
+// S7b: a v0.3.0 consumer writes no rule, and the read of the account's groups
+// as its session connects holds up none of its intake: with no rule no group is
+// judged by its size, so nothing waits for one. Catches the judge waiting for
+// the read under no rule, which would hold OpenBSP's group messages for as long
+// as WhatsApp takes to answer it.
+func TestWithNoRuleIntakeNeverWaitsForTheGroupsRead(t *testing.T) {
+	m, session, wire := judgedHarness(t, "")
+	m.userInfo = func(context.Context, *Session, []types.JID) (map[types.JID]types.UserInfo, error) {
+		return nil, errors.New("no profile reads here")
+	}
+	release := make(chan struct{})
+	defer close(release)
+	wire.joined = func() ([]*types.GroupInfo, error) {
+		<-release
+		return []*types.GroupInfo{{JID: largeJID, ParticipantCount: 600}}, nil
+	}
+	connect(t, m, session)
+
+	handledNow := make(chan bool, 1)
+	go func() { handledNow <- m.handleEvent(session, imageIn(largeJID, anaJID, "G1")) }()
+	select {
+	case ok := <-handledNow:
+		if !ok {
+			t.Fatal("the group's message was reported unhandled")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("with no rule, a group's message waited for the account's groups to be read")
+	}
+	if n := messagesIn(t, readStream(t, m.stream, session.key().String(), "", 0)); n != 1 {
+		t.Errorf("with no rule the group's message left %d message(s), want 1", n)
 	}
 }
