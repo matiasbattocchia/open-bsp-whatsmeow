@@ -381,6 +381,83 @@ func TestAV030StoreOpensAndItsConsumerReadsOn(t *testing.T) {
 	}
 }
 
+// A store upgraded, rolled back to v0.3.0 and upgraded again opens. Its rows are
+// keyed on the first open alone, a profile already under the key keeping that
+// row; what the rolled-back binary wrote under the number stays there, said once
+// in the log. Catches the rows keyed again on every start, whose profiles collide
+// with the keyed ones and keep the bridge from starting.
+func TestAStoreRolledBackToV030AndUpgradedAgainOpens(t *testing.T) {
+	eachEngine(t, func(t *testing.T, newStore func() string) {
+		ctx := context.Background()
+		path := newStore()
+		dsn := path
+		if !strings.HasPrefix(path, "postgres") {
+			dsn = "file:" + path
+		}
+		number, peer := "5491155550100", "5491199990000"
+		rolledBack := func(st *Store) { // what v0.3.0 writes, under the number
+			t.Helper()
+			for _, statement := range []string{
+				`insert into bridge_profiles (account, peer, read_at) values ('` + number + `', '` + peer + `', 1)`,
+				`insert into bridge_stream (address, kind, payload, queued_at) values ('` + number + `', 'batch', '{}', 1)`,
+			} {
+				if _, err := st.DB.ExecContext(ctx, statement); err != nil {
+					t.Fatal(err)
+				}
+			}
+			st.DB.Close()
+		}
+		count := func(st *Store, table, column, address string) int {
+			t.Helper()
+			var n int
+			if err := st.DB.QueryRowContext(ctx, `select count(*) from `+table+` where `+column+` = $1`, address).Scan(&n); err != nil {
+				t.Fatal(err)
+			}
+			return n
+		}
+
+		// a store a v0.4.0 without the marker keyed, then rolled back
+		st := openStore(t, path)
+		if err := st.SaveMapping(ctx, SessionMapping{DeviceJID: number + ".0:1@s.whatsapp.net", OrganizationID: "acme", Address: number}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st.DB.ExecContext(ctx, `insert into bridge_profiles (account, peer, read_at) values ($1, $2, 2)`, number+"@acme", peer); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st.DB.ExecContext(ctx, `drop table if exists bridge_migrations`); err != nil {
+			t.Fatal(err)
+		}
+		rolledBack(st)
+
+		st = openStore(t, path) // upgraded
+		if n := count(st, "bridge_profiles", "account", number+"@acme"); n != 1 || count(st, "bridge_profiles", "account", number) != 0 {
+			t.Errorf("upgraded, the profile is under the key %d time(s) and left under the number", n)
+		}
+		if n := count(st, "bridge_stream", "address", number+"@acme"); n != 1 {
+			t.Errorf("upgraded, %d item(s) are under the key, want 1", n)
+		}
+		rolledBack(st)
+
+		var warned []string
+		again, err := OpenStore(ctx, dsn, warnHook{Logger: waLog.Noop, warned: func(line string) {
+			if strings.Contains(line, number) {
+				warned = append(warned, line)
+			}
+		}})
+		if err != nil {
+			t.Fatalf("upgraded again after a rollback, the store does not open: %v", err)
+		}
+		defer again.DB.Close()
+		if count(again, "bridge_profiles", "account", number) != 1 || count(again, "bridge_stream", "address", number) != 1 ||
+			count(again, "bridge_stream", "address", number+"@acme") != 1 {
+			t.Errorf("upgraded again, what the rollback wrote under the number was filed under the session")
+		}
+		if len(warned) != 1 {
+			t.Errorf("what the rollback left was said %d time(s), want once: %q", len(warned), warned)
+		}
+	})
+}
+
 // S3: a pairing that asks no window, from a consumer of contract 1, keeps the 12
 // hours v0.3.0 gave every session: an item 11 hours old is still read, one 13
 // hours old is gone as before. What it adds rides along unasked: a gap word in

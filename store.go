@@ -338,16 +338,42 @@ func finishOpen(ctx context.Context, db *sql.DB, dialect string, log waLog.Logge
 	return &Store{DB: db, Container: container, keys: &keyring{db: db, inner: container, log: log}}, nil
 }
 
+// migrationSessionKeys is the marker keySessionRows leaves in bridge_migrations
+// once it has run.
+const migrationSessionKeys = "session_keys"
+
 // keySessionRows files the rows a bridge kept under a number alone, before
 // sessions were keyed by owner and number, under the session that number's
 // mapping names: the stream's items and media, the outbox's batches, and the
 // profiles read. Its owner is the organization the session was paired with. A
-// row already under a key holds an @, which no number does, so a row is moved
-// once and every start after finds nothing to move. A number two owners'
-// mappings name goes to the first by device: a bridge before keys held one
-// session per number, and its rows were that number's. Rows of a number no
-// mapping names stay as they are, read by the number alone (Stream.Keys).
+// number two owners' mappings name goes to the first by device: a bridge before
+// keys held one session per number, and its rows were that number's. Rows of a
+// number no mapping names stay as they are, read by the number alone
+// (Stream.Keys).
+//
+// It runs once, on the first open, and leaves a marker row saying so: run on
+// every start, it would file a stream a logged-out session left under its number
+// into whichever owner pairs that number next, and the rows of a binary rolled
+// back to v0.3.0 into the session it shares a number with. A profile the session
+// already holds under its key keeps that row, the number's is dropped. Rows found
+// under a mapped number on a later start are said once, and left where they are.
 func keySessionRows(ctx context.Context, db *sql.DB, log waLog.Logger) error {
+	if _, err := db.ExecContext(ctx, `
+		create table if not exists bridge_migrations (
+			name   text primary key,
+			ran_at bigint not null
+		)`); err != nil {
+		return err
+	}
+	var ran int
+	if err := db.QueryRowContext(ctx, `
+		select count(*) from bridge_migrations where name = $1`, migrationSessionKeys).Scan(&ran); err != nil {
+		return err
+	}
+	if ran > 0 {
+		return sayUnkeyedRows(ctx, db, log)
+	}
+
 	rows, err := db.QueryContext(ctx, `
 		select organization_id, address from bridge_sessions order by device_jid`)
 	if err != nil {
@@ -378,7 +404,9 @@ func keySessionRows(ctx context.Context, db *sql.DB, log waLog.Logger) error {
 			`update bridge_stream set address = $1 where address = $2`,
 			`update bridge_stream_media set address = $1 where address = $2`,
 			`update bridge_outbox set address = $1 where address = $2`,
-			`update bridge_profiles set account = $1 where account = $2`,
+			`insert into bridge_profiles (account, peer, read_at, picture_id, picture)
+			select cast($1 as text), peer, read_at, picture_id, picture from bridge_profiles where account = $2
+			on conflict (account, peer) do nothing`,
 		} {
 			result, err := tx.ExecContext(ctx, statement, key.String(), key.address)
 			if err != nil {
@@ -387,11 +415,57 @@ func keySessionRows(ctx context.Context, db *sql.DB, log waLog.Logger) error {
 			n, _ := result.RowsAffected()
 			moved += n
 		}
+		if _, err := tx.ExecContext(ctx, `delete from bridge_profiles where account = $1`, key.address); err != nil {
+			return err
+		}
 		if moved > 0 {
 			log.Infof("Filed %d row(s) of %s under its session %s", moved, key.address, key)
 		}
 	}
+	if _, err := tx.ExecContext(ctx, `
+		insert into bridge_migrations (name, ran_at) values ($1, $2) on conflict (name) do nothing`,
+		migrationSessionKeys, time.Now().UnixMilli()); err != nil {
+		return err
+	}
 	return tx.Commit()
+}
+
+// sayUnkeyedRows logs, in one line, the rows under a number alone that a mapping
+// names, which a binary rolled back to v0.3.0 writes once the rows are keyed: no
+// session of the number reads them, and nothing files them.
+func sayUnkeyedRows(ctx context.Context, db *sql.DB, log waLog.Logger) error {
+	rows, err := db.QueryContext(ctx, `
+		select address, count(*) from (
+			select address from bridge_stream
+			union all select address from bridge_stream_media
+			union all select address from bridge_outbox
+			union all select account from bridge_profiles
+		) unkeyed
+		where address in (select address from bridge_sessions)
+		group by address order by address`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	var found []string
+	for rows.Next() {
+		var (
+			number string
+			n      int
+		)
+		if err := rows.Scan(&number, &n); err != nil {
+			return err
+		}
+		found = append(found, fmt.Sprintf("%s (%d)", number, n))
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if len(found) > 0 {
+		log.Warnf("Rows under a session's number alone, which a binary rolled back to v0.3.0 writes, are read by no session: %s. "+
+			"Only the store's backup from before the upgrade keeps what the rollback wrote", strings.Join(found, ", "))
+	}
+	return nil
 }
 
 // SessionMapping links a whatsmeow device to the OpenBSP organization and

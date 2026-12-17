@@ -98,9 +98,10 @@ they rely on the disk's own encryption.
 - **The store migrates on its first open.** v0.4.0 moves each session's rows
   under its new key, `<address>@<owner>` (the owner being the
   `organization_id` it was paired with), and adds its own tables; there is no
-  step to run, and a consumer reads on from the cursor it holds. v0.3.0 does
-  not read the moved rows back, so keep a copy of the store if you may roll
-  back.
+  step to run, and a consumer reads on from the cursor it holds. The move runs
+  once. v0.3.0 does not read the moved rows back, and what it writes after a
+  rollback stays under the bare number, where a later v0.4.0 only logs it, so
+  rolling back needs the copy of the store taken before the upgrade.
 - **Contract 1 consumers are unaffected.** A consumer that sends no
   `Bridge-Contract: 2`, such as OpenBSP or a v0.3.0 pull client, gets v0.3.0's
   routes, fields, plain-text errors and `503` for a rate limit, and the
