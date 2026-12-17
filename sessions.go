@@ -149,6 +149,9 @@ type Session struct {
 	// The account's own profile: when it was last read, and whether a watch
 	// reads it daily (profiles.go).
 	own ownProfile
+
+	// The chats it has seen, admitted or refused (chats.go).
+	chats chatRecords
 }
 
 // sessionKey names a session: its owner and its number. Written
@@ -330,6 +333,9 @@ type Manager struct {
 	// kept history sync is, nil ACKED_RETRY and INTAKE_BACKOFF (intake.go).
 	ackedRetry, intakeBackoff []time.Duration
 
+	// The manager's clock, nil time.Now: when a seen chat was announced (chats.go).
+	clock func() time.Time
+
 	// How a held session's socket is dialled, nil its own client's Connect, and
 	// how often a locked session's keys are tried, zero KEYS_RETRY (devices.go).
 	connect   func(*Session) error
@@ -407,6 +413,7 @@ func (m *Manager) Start(ctx context.Context) error {
 	}
 
 	go m.watchForResume()
+	go m.writeChatsBehind()
 	return nil
 }
 
@@ -950,6 +957,11 @@ const UNLINK_WAIT = 30 * time.Second
 func (m *Manager) replace(ctx context.Context, old, session *Session) {
 	m.log.Infof("Session %s paired again as %s: logging out %s", session.key(), session.DeviceJID, old.DeviceJID)
 	old.stopAwaiting()
+	// the session keeps the chats it has seen: what the old pairing saw of them
+	// is written before the new one reads them
+	if err := m.writeChats(old); err != nil {
+		m.log.Errorf("Write the chats %s's replaced pairing saw failed: %v", old.key(), err)
+	}
 	if !old.sameConsumer(session) {
 		m.postSessionEvent(old, "logged_out", map[string]any{"cause": "replaced"})
 	}
@@ -1084,9 +1096,12 @@ func (m *Manager) forget(ctx context.Context, session *Session) error {
 	m.mu.Unlock()
 
 	err := m.store.ForgetAccount(ctx, session.DeviceJID, session.key())
-	if held { // a pairing that replaced it keeps the rule
+	if held { // a pairing that replaced it keeps the rule and the chats it has seen
 		if ruleErr := m.store.ForgetFilter(ctx, session.key().String()); ruleErr != nil {
 			err = errors.Join(err, fmt.Errorf("forget the rule: %w", ruleErr))
+		}
+		if chatsErr := m.forgetChats(ctx, session); chatsErr != nil {
+			err = errors.Join(err, fmt.Errorf("forget the chats: %w", chatsErr))
 		}
 	}
 	return err

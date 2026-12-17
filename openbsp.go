@@ -98,6 +98,9 @@ type WebhookBatch struct {
 	Edits    []WebhookEdit    `json:"edits,omitempty"`
 	Revokes  []WebhookRevoke  `json:"revokes,omitempty"`
 	Typing   []WebhookTyping  `json:"typing,omitempty"`
+	// Chats the session's rule refuses, announced so its consumer can offer to
+	// watch them (chats.go): content-free, never a message or a sender.
+	ChatSeen []ChatSeen `json:"chat_seen,omitempty"`
 }
 
 // WebhookTyping is a chat's typing state as WhatsApp reports it: somebody began

@@ -300,6 +300,11 @@ func finishOpen(ctx context.Context, db *sql.DB, dialect string, log waLog.Logge
 		return nil, fmt.Errorf("create bridge_filters: %w", err)
 	}
 
+	// The chats each session has seen, and their anchors (chats.go).
+	if err := createChats(ctx, db); err != nil {
+		return nil, fmt.Errorf("create bridge_chats: %w", err)
+	}
+
 	// The dispatches' idempotency keys and their answers (dispatches.go).
 	if err := createDispatchesTable(ctx, db); err != nil {
 		return nil, err

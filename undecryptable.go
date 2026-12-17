@@ -40,7 +40,7 @@ func (m *Manager) handleUndecryptable(session *Session, evt *events.Undecryptabl
 		return nil
 	}
 	chat, alt := messageChat(evt.Info.MessageSource)
-	if verdict, err := m.admit(session, chat, alt, lineTraffic); err != nil || !verdict.admits() {
+	if verdict, err := m.admit(session, sighting{chat: chat, alt: alt, line: lineTraffic, at: evt.Info.Timestamp}); err != nil || !verdict.admits() {
 		return err
 	}
 	// A view-once medium is never sent to linked devices, nor is a message in a

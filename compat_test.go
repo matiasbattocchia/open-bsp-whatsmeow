@@ -498,3 +498,22 @@ func TestWithNoRuleIntakeKeepsWhatV030Kept(t *testing.T) {
 		t.Errorf("with no rule, the group's image was downloaded %d time(s), want 1", n)
 	}
 }
+
+// S6: with no rule nothing is refused, so chat_seen never comes, live or from a
+// pairing's history; the records are kept all the same, for the anchors a
+// history request needs. Catches a v0.3.0 consumer handed a feed it never asked
+// for.
+func TestWithNoRuleNoChatIsEverAnnounced(t *testing.T) {
+	m, session, _ := judgedHarness(t, "")
+	handled(t, m, session, textAt(bobJID, "B1", "hola", roomAt))
+	if err := m.handleHistorySync(session, &events.HistorySync{Data: historyOf(anaJID, bobJID)}, HistoryAsk{None: true}); err != nil {
+		t.Fatal(err)
+	}
+	items := readStream(t, m.stream, session.key().String(), "", 0)
+	if len(items) != 1 || strings.Contains(string(items[0].Body), "chat_seen") {
+		t.Errorf("with no rule the stream holds %d item(s): %s", len(items), items[0].Body)
+	}
+	if got, err := m.chatAnchorOf(session, anaJID.User); err != nil || got.id != "H1" {
+		t.Errorf("with no rule Ana's anchor is %+v (%v)", got, err)
+	}
+}

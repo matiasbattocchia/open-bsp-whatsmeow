@@ -523,8 +523,8 @@ func TestARefusedChatsImageIsNeverDownloaded(t *testing.T) {
 	if n := wire.asked("Download"); n != 0 {
 		t.Fatalf("a refused group's image was downloaded %d time(s)", n)
 	}
-	if items := readStream(t, m.stream, session.key().String(), "", 0); len(items) != 0 {
-		t.Fatalf("a refused group's image left %+v", items)
+	if items := traffic(t, readStream(t, m.stream, session.key().String(), "", 0)); len(items) != 0 {
+		t.Fatalf("a refused group's image left %s", items[0].Body)
 	}
 
 	handled(t, m, session, imageIn(anaJID, anaJID, "D1"))
@@ -534,6 +534,22 @@ func TestARefusedChatsImageIsNeverDownloaded(t *testing.T) {
 	if ids := streamIDs(t, m.stream, session.key().String()); len(ids) != 1 || !strings.HasSuffix(ids[0], ".D1") {
 		t.Errorf("the stream holds %v, want D1", ids)
 	}
+}
+
+// traffic is the items of a stream but the announcements of refused chats: what a
+// refused chat yields is its chat_seen alone.
+func traffic(t *testing.T, items []StreamItem) []StreamItem {
+	t.Helper()
+	var kept []StreamItem
+	for _, item := range items {
+		var b WebhookBatch
+		if item.Type == itemBatch && json.Unmarshal(item.Body, &b) == nil && len(b.ChatSeen) > 0 &&
+			len(b.Messages)+len(b.Statuses)+len(b.Contacts)+len(b.Rooms)+len(b.Edits)+len(b.Revokes)+len(b.Typing) == 0 {
+			continue
+		}
+		kept = append(kept, item)
+	}
+	return kept
 }
 
 // chatTraffic is every kind of line a direct chat's traffic is, other than a
@@ -560,11 +576,11 @@ func TestEveryKindOfARefusedChatsTrafficLeavesNoItem(t *testing.T) {
 	key := session.key().String()
 
 	handled(t, m, session, chatTraffic(bobJID)...)
-	if items := readStream(t, m.stream, key, "", 0); len(items) != 0 {
+	if items := traffic(t, readStream(t, m.stream, key, "", 0)); len(items) != 0 {
 		t.Fatalf("a refused chat's traffic left %d item(s): %s", len(items), items[0].Body)
 	}
 	handled(t, m, session, chatTraffic(anaJID)...)
-	if items := readStream(t, m.stream, key, "", 0); len(items) != len(chatTraffic(anaJID)) {
+	if items := traffic(t, readStream(t, m.stream, key, "", 0)); len(items) != len(chatTraffic(anaJID)) {
 		t.Errorf("a watched chat's traffic left %d item(s), want %d", len(items), len(chatTraffic(anaJID)))
 	}
 }
@@ -599,7 +615,7 @@ func TestARefusedChatsHistoryConversationYieldsNoItem(t *testing.T) {
 		t.Fatal(err)
 	}
 	var chats []string
-	for _, item := range readStream(t, m.stream, session.key().String(), "", 0) {
+	for _, item := range traffic(t, readStream(t, m.stream, session.key().String(), "", 0)) {
 		chats = append(chats, batchChats(item.Body)...)
 	}
 	if len(chats) != 2 || chats[0] != anaJID.User || chats[1] != anaJID.User {
@@ -654,7 +670,7 @@ func TestAnUnreadableRuleStallsIntakeAndNeverDrops(t *testing.T) {
 		t.Errorf("an unjudged message counted %d tries (%v)", tries, err)
 	}
 	if items := readStream(t, m.stream, key, "", 0); len(items) != 0 {
-		t.Fatalf("an unjudged message left %+v: no gap, no item", items)
+		t.Fatalf("an unjudged message left %+v: no gap, no item, no chat seen", items)
 	}
 
 	if err := m.store.SaveFilter(context.Background(), key, ruleOf(t, `{"revision": "r2", "mode": "none", "watch": ["`+anaJID.User+`"]}`), nil); err != nil {

@@ -282,14 +282,16 @@ func (s *Session) directChat(item filterItem, chat, alt types.JID) (filterItem, 
 // be, and nothing is lost for it).
 var errUnjudged = errors.New("not judged")
 
-// admit judges an item of chat at intake, before anything that costs: what it
-// answers is the verdict, or errUnjudged.
-func (m *Manager) admit(session *Session, chat, alt types.JID, line itemLine) (filterVerdict, error) {
-	verdict, err := m.judgeChat(session, chat, alt, line)
+// admit judges an item of a chat at intake, before anything that costs, and
+// keeps what it says of the chat in the session's record, announcing a refused
+// chat when it is due (chats.go). It answers the verdict, or errUnjudged, or the
+// error of a record or an announcement not written.
+func (m *Manager) admit(session *Session, s sighting) (filterVerdict, error) {
+	verdict, err := m.judgeChat(session, s.chat, s.alt, s.line)
 	if err != nil {
 		return verdict, fmt.Errorf("%w: %w", errUnjudged, err)
 	}
-	return verdict, nil
+	return verdict, m.sawChat(session, s, verdict)
 }
 
 // messageChat is the chat a message (or its receipt, its typing) is judged by,
@@ -324,9 +326,12 @@ func (m *Manager) admitsPerson(session *Session, jid, alt types.JID) (bool, erro
 	if session.profiles.metHere(address) {
 		return true, nil
 	}
-	verdict, err := m.admit(session, jid.ToNonAD(), alt, lineTraffic)
-	if err != nil || verdict.admits() {
-		return verdict.admits(), err
+	verdict, err := m.judgeChat(session, jid.ToNonAD(), alt, lineTraffic)
+	if err != nil {
+		return false, fmt.Errorf("%w: %w", errUnjudged, err)
+	}
+	if verdict.admits() {
+		return true, nil
 	}
 	read, err := m.store.ProfileRead(context.Background(), session.key().String(), address)
 	if err != nil {
@@ -542,6 +547,9 @@ func (m *Manager) pairedRule(ctx context.Context, session *Session, replaced boo
 			m.log.Errorf("Keep %s's rule %q failed, holding it in memory: %v", key, session.firstRule.Revision, err)
 			m.store.holdFilter(key, session.firstRule)
 		}
+		if err := m.forgetIgnored(ctx, session, session.firstRule); err != nil {
+			m.log.Errorf("Clear the activity of the chats %s's rule ignores failed: %v", key, err)
+		}
 	case !replaced:
 		if err := m.store.ForgetFilter(ctx, key); err != nil {
 			m.log.Errorf("Drop the rule left under %s failed, judging without it: %v", key, err)
@@ -623,6 +631,13 @@ func (s *Server) handleWriteFilter(w http.ResponseWriter, r *http.Request) {
 			fmt.Sprintf("the stored rule is not revision %q", *req.IfRevision), nil)
 		return
 	case err != nil:
+		apiError(w, r, http.StatusInternalServerError, "", err.Error(), nil)
+		return
+	}
+	// a chat the rule turns away keeps no trace of its activity from now on, nor
+	// what was recorded before (chats.go); the rule is kept either way, and a
+	// write again clears what this one could not
+	if err := s.manager.forgetIgnored(r.Context(), session, rule); err != nil {
 		apiError(w, r, http.StatusInternalServerError, "", err.Error(), nil)
 		return
 	}

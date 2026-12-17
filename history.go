@@ -35,9 +35,9 @@ func (m *Manager) handleHistorySync(session *Session, evt *events.HistorySync, a
 
 	syncType := evt.Data.GetSyncType().String()
 	if ask.None {
-		m.log.Infof("History sync (%s) for %s: none asked, %d conversations left",
+		m.log.Infof("History sync (%s) for %s: none asked, %d conversations seen and left",
 			syncType, session.Address, len(evt.Data.GetConversations()))
-		return nil
+		return m.seeHistory(session, evt.Data)
 	}
 	m.log.Infof("History sync (%s) for %s: %d conversations, %d pushnames",
 		syncType, session.Address,
@@ -96,8 +96,9 @@ func (m *Manager) handleHistorySync(session *Session, evt *events.HistorySync, a
 		if err != nil || chat == types.StatusBroadcastJID {
 			continue
 		}
-		// each conversation is judged by its chat, before a channel's role is read
-		verdict, err := m.admit(session, chat, conversationAlt(conversation, chat), lineTraffic)
+		// each conversation is judged by its chat, before a channel's role is read,
+		// and seen: its record, its anchor, a refused one announced
+		verdict, err := m.admit(session, historySighting(conversation, chat))
 		if err != nil {
 			return err
 		}
@@ -247,6 +248,23 @@ func (m *Manager) handleHistorySync(session *Session, evt *events.HistorySync, a
 	m.log.Infof("History sync (%s) for %s done: %d imported, %d skipped",
 		syncType, session.Address, imported, skipped)
 	stubs.log(m.log, session.Address)
+	return nil
+}
+
+// seeHistory is a history sync whose messages the pairing did not ask for: each
+// conversation is judged and seen all the same, so the session's records hold
+// the chats the pairing's history names, their anchors with them, and its
+// consumer hears of those the rule refuses.
+func (m *Manager) seeHistory(session *Session, data *waHistorySync.HistorySync) error {
+	for _, conversation := range data.GetConversations() {
+		chat, err := types.ParseJID(conversation.GetID())
+		if err != nil || chat == types.StatusBroadcastJID {
+			continue
+		}
+		if _, err := m.admit(session, historySighting(conversation, chat)); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 

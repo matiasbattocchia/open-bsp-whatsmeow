@@ -594,7 +594,10 @@ list) and never reads the platform for it. With no rule nothing is refused, and
 The bridge keeps its record of each chat it has seen until the session ends:
 the kind, name, members and last activity, and, on WhatsApp, an anchor (the
 newest message's key and time, no content), which [History](#history) builds
-on.
+on. A chat on `ignore` keeps only its kind, name and members: no last activity
+and no anchor while it is ignored, and a rule that puts it on `ignore` clears
+those recorded before, so a history request after it is unignored answers
+`409 no_anchor` until its next message.
 
 ## The read family
 

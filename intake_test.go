@@ -390,7 +390,7 @@ func TestAHistorySyncLetGoNamesItsChatsAndCount(t *testing.T) {
 		t.Fatal("the history sync was reported unhandled")
 	}
 	awaitImport(t, m.store)
-	items := readStream(t, m.stream, session.key().String(), "", 0)
+	items := traffic(t, readStream(t, m.stream, session.key().String(), "", 0))
 	if len(items) != 1 {
 		t.Fatalf("the stream holds %+v, want the gap alone", items)
 	}

@@ -151,7 +151,8 @@ func (m *Manager) handle(session *Session, evt any) error {
 	case *events.JoinedGroup:
 		// the account's own arrival is a membership line, judged by mode and lists
 		group := v.JID.ToNonAD()
-		verdict, err := m.admit(session, group, types.JID{}, lineMembership)
+		verdict, err := m.admit(session, sighting{chat: group, line: lineMembership, at: m.now(),
+			name: v.Name, members: max(v.ParticipantCount, len(v.Participants))})
 		if err != nil {
 			return err
 		}
@@ -170,7 +171,7 @@ func (m *Manager) handle(session *Session, evt any) error {
 		if v.JID.Server != types.GroupServer {
 			return m.personChanged(session, v.JID)
 		}
-		if verdict, err := m.admit(session, v.JID, types.JID{}, lineTraffic); err != nil || !verdict.admits() {
+		if verdict, err := m.admit(session, sighting{chat: v.JID, line: lineTraffic, at: changedAt(v.Timestamp)}); err != nil || !verdict.admits() {
 			return err
 		}
 		if change, ok := pictureChange(session, v); ok {
@@ -195,20 +196,20 @@ func (m *Manager) handle(session *Session, evt any) error {
 		}
 		// the whole list is the baseline, refused chats in it too; only the lines
 		// are judged
-		return m.postAdmitted(session, favoriteChanges(session, v)...)
+		return m.postAdmitted(session, false, favoriteChanges(session, v)...)
 
 	case *events.Blocklist:
 		if v.Action == events.BlocklistActionModify {
 			m.log.Warnf("Blocklist for %s changed without saying how — no line", session.Address)
 		}
-		return m.postAdmitted(session, blockChanges(session, v)...)
+		return m.postAdmitted(session, false, blockChanges(session, v)...)
 
 	case *events.CallOffer, *events.CallAccept, *events.CallTerminate,
 		*events.CallReject, *events.CallOfferNotice:
 		// a call rings and ends in different events, so each is followed whatever
 		// the rule says of its chat; only its line is judged
 		if change, ok := callChange(session, v); ok {
-			return m.postAdmitted(session, change)
+			return m.postAdmitted(session, true, change)
 		}
 	}
 	return nil
@@ -221,7 +222,11 @@ func (m *Manager) handle(session *Session, evt any) error {
 // membership line says under the rule's mode and lists alone.
 func (m *Manager) handleGroupInfo(session *Session, v *events.GroupInfo) error {
 	group := v.JID.ToNonAD()
-	verdict, err := m.admit(session, group, types.JID{}, lineTraffic)
+	seen := sighting{chat: group, line: lineTraffic, at: changedAt(v.Timestamp)}
+	if v.Name != nil {
+		seen.name = v.Name.Name
+	}
+	verdict, err := m.admit(session, seen)
 	if err != nil {
 		return err
 	}
@@ -235,7 +240,8 @@ func (m *Manager) handleGroupInfo(session *Session, v *events.GroupInfo) error {
 		if len(change.Joined) == 0 && len(change.Left) == 0 {
 			return nil
 		}
-		if verdict, err = m.admit(session, group, types.JID{}, lineMembership); err != nil || !verdict.admits() {
+		seen.line = lineMembership
+		if verdict, err = m.admit(session, seen); err != nil || !verdict.admits() {
 			return err
 		}
 		change = membershipOf(change)
@@ -264,7 +270,8 @@ func (m *Manager) postView(session *Session, evt any) error {
 	if !ok {
 		return nil
 	}
-	if verdict, err := m.admit(session, chat, types.JID{}, lineTraffic); err != nil || !verdict.admits() {
+	// the account's own view of the chat is no traffic in it
+	if verdict, err := m.admit(session, sighting{chat: chat, line: lineTraffic}); err != nil || !verdict.admits() {
 		return err
 	}
 	if change, ok := viewChange(session, evt); ok {
@@ -274,10 +281,15 @@ func (m *Manager) postView(session *Session, evt any) error {
 }
 
 // postAdmitted posts each room's line whose chat the rule admits, judged by the
-// line's address.
-func (m *Manager) postAdmitted(session *Session, rooms ...WebhookRoom) error {
+// line's address. traffic says the lines are the chat's traffic (a call), not the
+// account's own view of it (a favorite, a block).
+func (m *Manager) postAdmitted(session *Session, traffic bool, rooms ...WebhookRoom) error {
 	for _, room := range rooms {
-		verdict, err := m.admit(session, addressJID(room.Address), types.JID{}, lineTraffic)
+		seen := sighting{chat: addressJID(room.Address), line: lineTraffic}
+		if traffic {
+			seen.at, _ = time.Parse(time.RFC3339, room.Timestamp)
+		}
+		verdict, err := m.admit(session, seen)
 		if err != nil {
 			return err
 		}
@@ -1213,11 +1225,21 @@ func (m *Manager) handleMessage(session *Session, evt *events.Message) error {
 		m.log.Debugf("Protocol message %s (%s) has no content of its own", evt.Info.ID, pm.GetType())
 		return nil
 	}
+	// nor is a message with nothing to say (a group's sender key alone, a copy)
+	if reason := saysNothing(evt.Message); reason != "" {
+		m.log.Debugf("Message %s has no content of its own: %s", evt.Info.ID, reason)
+		return nil
+	}
 
 	// The rule judges the message by its chat before anything costs: a channel's
 	// role, a medium, a group's facts, a poll kept, a person met.
 	chat, alt := messageChat(evt.Info.MessageSource)
-	verdict, err := m.admit(session, chat, alt, lineTraffic)
+	seen := sighting{chat: chat, alt: alt, line: lineTraffic, at: evt.Info.Timestamp}
+	if chat == evt.Info.Chat {
+		// a list's message is in the list on the phone, not in the chat judged
+		seen.anchor = messageAnchor(evt)
+	}
+	verdict, err := m.admit(session, seen)
 	if err != nil {
 		return err
 	}
@@ -1255,11 +1277,6 @@ func (m *Manager) handleMessage(session *Session, evt *events.Message) error {
 
 	if add := evt.Message.GetPollAddOptionMessage(); add != nil {
 		return m.addPollOption(session, evt, add.GetPollCreationMessageKey(), add.GetAddOption().GetOptionName())
-	}
-
-	if reason := saysNothing(evt.Message); reason != "" {
-		m.log.Debugf("Message %s has no content of its own: %s", evt.Info.ID, reason)
-		return nil
 	}
 
 	content, mediaErr := m.buildContent(session, evt, true)
@@ -1427,7 +1444,7 @@ func (m *Manager) handleChatPresence(session *Session, evt *events.ChatPresence)
 		return nil
 	}
 	chat, alt := messageChat(evt.MessageSource)
-	if verdict, err := m.admit(session, chat, alt, lineTraffic); err != nil || !verdict.admits() {
+	if verdict, err := m.admit(session, sighting{chat: chat, alt: alt, line: lineTraffic, at: m.now()}); err != nil || !verdict.admits() {
 		return err
 	}
 	batch := WebhookBatch{OrganizationAddress: session.Address, Typing: []WebhookTyping{typing}}
@@ -1493,7 +1510,7 @@ func (m *Manager) handleReceipt(session *Session, evt *events.Receipt) error {
 	}
 
 	chat, alt := messageChat(evt.MessageSource)
-	if verdict, err := m.admit(session, chat, alt, lineTraffic); err != nil || !verdict.admits() {
+	if verdict, err := m.admit(session, sighting{chat: chat, alt: alt, line: lineTraffic, at: evt.Timestamp}); err != nil || !verdict.admits() {
 		return err
 	}
 
