@@ -99,7 +99,10 @@ type Session struct {
 	factsMu sync.Mutex
 	facts   map[string]groupFacts
 	sizes   map[string]int
-	joined  joinedGroups
+	// The groups read for their size alone, whose community is still to be named
+	// (readGroupSize).
+	communities map[string]bool
+	joined      joinedGroups
 
 	// The channels the account has been seen in, and whether it runs each
 	// (channels.go), kept from WhatsApp's answer until it says the account left.
@@ -270,6 +273,31 @@ func (s *Session) groupSize(address string) int {
 		return facts.members
 	}
 	return s.sizes[address]
+}
+
+// markCommunityDue notes that a group's community is still to be named;
+// communityDue answers it, and takeCommunityDue answers it and clears it.
+func (s *Session) markCommunityDue(address string) {
+	s.factsMu.Lock()
+	defer s.factsMu.Unlock()
+	if s.communities == nil {
+		s.communities = make(map[string]bool)
+	}
+	s.communities[address] = true
+}
+
+func (s *Session) communityDue(address string) bool {
+	s.factsMu.Lock()
+	defer s.factsMu.Unlock()
+	return s.communities[address]
+}
+
+func (s *Session) takeCommunityDue(address string) bool {
+	s.factsMu.Lock()
+	defer s.factsMu.Unlock()
+	due := s.communities[address]
+	delete(s.communities, address)
+	return due
 }
 
 // noteAddressingMode records what namespace a chat addresses people in.

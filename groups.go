@@ -114,51 +114,72 @@ type groupReader func(ctx context.Context, jid types.JID) (*types.GroupInfo, err
 
 // readGroup answers a group's facts: kept from the last read, else read now and
 // kept. The read names the group and, when it sits in a community the bridge
-// has not named yet, reads the community's subject too. ok is false when the
+// has not named yet, reads the community's subject too; so does the first call
+// after a read that sized the group alone (readGroupSize). ok is false when the
 // group cannot be read.
 func readGroup(session *Session, jid types.JID, read groupReader) (groupFacts, bool) {
 	address := jid.ToNonAD().String()
-	if facts, ok := session.cachedGroup(address); ok {
-		return facts, true
-	}
 	ctx, cancel := context.WithTimeout(context.Background(), GROUP_READ)
 	defer cancel()
+	if facts, ok := session.cachedGroup(address); ok {
+		if session.takeCommunityDue(address) {
+			nameCommunity(ctx, session, facts, read)
+		}
+		return facts, true
+	}
 	info, err := read(ctx, jid.ToNonAD())
 	if err != nil || info == nil {
 		return groupFacts{}, false
 	}
 	facts := session.noteGroup(info, ownUsers(session)...)
-	if facts.parent != "" && session.groupName(facts.parent) == "" {
-		if parent, err := types.ParseJID(facts.parent); err == nil {
-			if community, err := read(ctx, parent); err == nil && community != nil {
-				session.noteGroupName(facts.parent, community.Name)
-			}
-		}
-	}
+	nameCommunity(ctx, session, facts, read)
 	return facts, true
 }
 
+// nameCommunity reads the subject of the community a group sits in, unless it
+// sits in none or the bridge has named it already.
+func nameCommunity(ctx context.Context, session *Session, facts groupFacts, read groupReader) {
+	if facts.parent == "" || session.groupName(facts.parent) != "" {
+		return
+	}
+	if parent, err := types.ParseJID(facts.parent); err == nil {
+		if community, err := read(ctx, parent); err == nil && community != nil {
+			session.noteGroupName(facts.parent, community.Name)
+		}
+	}
+}
+
 // readGroupSize reads the facts of a group whose size the judge needs and the
-// session does not know, kept as any read is: over the session's wire, while it
-// is linked, each call within the account's limit for groups (limits.go). ok is
-// false when it is not read.
+// session does not know, kept as any read is: one read, over the session's wire,
+// while it is linked, within the account's limit for groups (limits.go). The
+// community the group sits in is left for its first admitted line to name
+// (readGroup), so a group the judge refuses costs the one read. ok is false when
+// it is not read.
 func (m *Manager) readGroupSize(session *Session, group types.JID) (groupFacts, bool) {
 	if !m.linked(session) {
 		return groupFacts{}, false
 	}
-	wire := m.wireOf(session)
-	return readGroup(session, group, func(ctx context.Context, jid types.JID) (info *types.GroupInfo, err error) {
-		err = m.limited(ctx, session, familyGroups, 0, func() (err error) {
-			info, err = wire.GetGroupInfo(ctx, jid)
-			return err
-		})
-		return info, err
+	ctx, cancel := context.WithTimeout(context.Background(), GROUP_READ)
+	defer cancel()
+	var info *types.GroupInfo
+	err := m.limited(ctx, session, familyGroups, 0, func() (err error) {
+		info, err = m.wireOf(session).GetGroupInfo(ctx, group)
+		return err
 	})
+	if err != nil || info == nil {
+		return groupFacts{}, false
+	}
+	facts := session.noteGroup(info, ownUsers(session)...)
+	if facts.parent != "" && session.groupName(facts.parent) == "" {
+		session.markCommunityDue(group.String())
+	}
+	return facts, true
 }
 
 // groupOf is readGroup over the session's own connection.
 func groupOf(session *Session, jid types.JID) (groupFacts, bool) {
-	if facts, ok := session.cachedGroup(jid.ToNonAD().String()); ok || session.Client == nil {
+	address := jid.ToNonAD().String()
+	if facts, ok := session.cachedGroup(address); session.Client == nil || (ok && !session.communityDue(address)) {
 		return facts, ok
 	}
 	return readGroup(session, jid, session.Client.GetGroupInfo)

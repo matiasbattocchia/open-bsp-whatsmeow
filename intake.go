@@ -131,7 +131,7 @@ func (m *Manager) handled(session *Session, evt any) bool {
 		if err == nil {
 			return true
 		}
-		if lost, acked := ackedBefore(session, evt); acked {
+		if lost, acked := m.ackedBefore(session, evt); acked {
 			return m.retryAcked(session, evt, err, lost)
 		}
 		m.log.Errorf("Handle %T for %s failed: %v", evt, session.key(), err)
@@ -207,7 +207,7 @@ var ACKED_RETRY = []time.Duration{100 * time.Millisecond, 500 * time.Millisecond
 // SynchronousAck; a call on arrival; app state once its patches are fetched, and
 // a blocklist, the handler's answer unread), and what its loss would be: when it
 // happened, how many lines, in which chats.
-func ackedBefore(session *Session, evt any) (lost loss, acked bool) {
+func (m *Manager) ackedBefore(session *Session, evt any) (lost loss, acked bool) {
 	var (
 		at    time.Time
 		count = 1
@@ -229,7 +229,7 @@ func ackedBefore(session *Session, evt any) (lost loss, acked bool) {
 	case *events.CallOffer, *events.CallAccept, *events.CallTerminate, *events.CallReject, *events.CallOfferNotice,
 		*events.Blocklist, *events.AppState, *events.Archive, *events.Mute, *events.Pin, *events.MarkChatAsRead,
 		*events.ClearChat, *events.DeleteChat, *events.LabelAssociationChat, *events.Star:
-		return roomLoss(session, evt), true
+		return m.roomLoss(session, evt), true
 	default:
 		return lost, false
 	}
@@ -242,9 +242,11 @@ func ackedBefore(session *Session, evt any) (lost loss, acked bool) {
 	return lost, true
 }
 
-// roomLoss is the loss of the room lines evt says: each in its chat, at its
-// time. Lines that do not even shape may be in any chat.
-func roomLoss(session *Session, evt any) (lost loss) {
+// roomLoss is the loss of the room lines evt says that the rule admits: each in
+// its chat, at its time. A line the rule refuses is no item, so no loss, and its
+// chat is not named; one it cannot judge is counted. Lines that do not even
+// shape may be in any chat.
+func (m *Manager) roomLoss(session *Session, evt any) (lost loss) {
 	defer func() {
 		if recover() != nil {
 			now := changedAt(time.Time{})
@@ -252,6 +254,9 @@ func roomLoss(session *Session, evt any) (lost loss) {
 		}
 	}()
 	for _, room := range roomLines(session, evt) {
+		if verdict, err := m.judgeChat(session, addressJID(room.Address), types.JID{}, lineTraffic); err == nil && !verdict.admits() {
+			continue
+		}
 		at, _ := time.Parse(time.RFC3339, room.Timestamp)
 		at = changedAt(at)
 		lost.span(at, at)

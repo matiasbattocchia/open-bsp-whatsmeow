@@ -210,3 +210,36 @@ func TestAGroupOfUnknownSizeIsReadBeforeItIsJudged(t *testing.T) {
 		t.Errorf("the groups were read %d time(s), want each once", n)
 	}
 }
+
+// A group of unknown size in a community is read once to be judged, its community
+// left unread: a group the rule refuses costs that read alone, and one it admits
+// has its community named when its line reads the group's facts. Catches the
+// size read reading the community too.
+func TestAGroupsSizeReadLeavesItsCommunityForItsLine(t *testing.T) {
+	m, session, wire := judgedHarness(t, `{"revision": "a", "mode": "all", "watch_only": {"min_members": 50}}`)
+	community := types.NewJID("120363000000000099", types.GroupServer)
+	small := types.NewJID("120363000000000063", types.GroupServer)
+	wire.groupInfo = func(jid types.JID) (*types.GroupInfo, error) {
+		info := &types.GroupInfo{JID: jid, GroupName: types.GroupName{Name: "Obra"}, ParticipantCount: 600}
+		if jid != community {
+			info.LinkedParentJID = community
+		}
+		if jid == small {
+			info.ParticipantCount = 10
+		}
+		return info, nil
+	}
+
+	handled(t, m, session, imageIn(largeJID, anaJID, "G1"))
+	if n := wire.asked("GetGroupInfo"); n != 1 {
+		t.Errorf("judging a refused group read %d group(s), want the group alone", n)
+	}
+	if got, err := m.judgeChat(session, small, types.JID{}, lineTraffic); err != nil || got != admitMode {
+		t.Fatalf("the small group judged %s (%v)", got, err)
+	}
+	readGroup(session, small, wire.GetGroupInfo) // what its admitted line does (groupOf)
+	if n := wire.asked("GetGroupInfo"); n != 3 || session.groupName(community.String()) != "Obra" {
+		t.Errorf("after the small group's line: %d read(s), community %q; want its community named",
+			n, session.groupName(community.String()))
+	}
+}

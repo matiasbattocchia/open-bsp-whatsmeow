@@ -420,6 +420,35 @@ func TestACallViewOrBlockLineNotWrittenIsTriedAgainThenSaidWithAGap(t *testing.T
 	}
 }
 
+// The gap for room lines that never wrote counts and names only the lines the
+// rule admits: a block of an ignored chat beside an admitted one is one line lost,
+// in the admitted chat. Catches a gap naming a chat its consumer turned away.
+func TestAnIntakeGapNamesNoChatTheRuleRefuses(t *testing.T) {
+	carol := types.NewJID("5491100000003", types.DefaultUserServer)
+	m, session, _ := judgedHarness(t, `{"revision": "a", "mode": "all", "ignore": ["`+carol.User+`"]}`)
+	m.ackedRetry = []time.Duration{time.Millisecond}
+
+	failInserts(t, m.store, `"rooms"`)
+	handled(t, m, session, &events.Blocklist{Changes: []events.BlocklistChange{
+		{JID: carol, Action: events.BlocklistChangeActionBlock},
+		{JID: bobJID, Action: events.BlocklistChangeActionBlock},
+	}})
+	gaps := 0
+	for _, item := range readStream(t, m.stream, session.key().String(), "", 0) {
+		if item.Type != itemEvent {
+			continue
+		}
+		gaps++
+		if gap := gapOf(t, item); gap["count"] != float64(1) ||
+			!strings.Contains(string(item.Body), `"chats":["`+bobJID.User+`"]`) {
+			t.Errorf("the gap says %s, want Bob's line alone", item.Body)
+		}
+	}
+	if gaps != 1 {
+		t.Errorf("%d gap(s), want 1", gaps)
+	}
+}
+
 // A history sync let go after its tries says what it held: the chats of the
 // conversations the rule admits, how many of their messages, and when they were
 // sent; a refused conversation is no loss. Catches a gap naming any chat and no
