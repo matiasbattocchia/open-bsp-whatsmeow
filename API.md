@@ -291,9 +291,12 @@ the new pairing completes:
 - The session keeps its stream, its window and its filter: a consumer reads on
   from its cursor, through what the old pairing left, into the new one's. A
   pairing that names a `filter` replaces the rule; one that names none keeps it.
+  History the old pairing took in and had yet to post is posted by the new one;
+  messages it failed to write, which never come back, are an `intake` gap.
 - The consumer hears `connected` with the new device. When the new pairing's
   delivery or receiver differ from the old one's, the old receiver hears
-  `logged_out` (`cause: "replaced"`) first.
+  `logged_out` (`cause: "replaced"`) first, after an `intake` gap for history
+  the old pairing had yet to post and one for messages it failed to write.
 
 A pairing by another owner never touches the first owner's session.
 

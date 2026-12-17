@@ -636,6 +636,53 @@ func (m *Manager) historyLoss(session *Session, row *pendingHistory) map[string]
 	return lost.extra(gapIntake)
 }
 
+// letHistoryGo says with a gap of cause "intake" each history sync the session
+// kept and had yet to import, and drops it: what a replaced pairing owed a
+// consumer the new pairing does not reach. One whose gap does not write is kept,
+// for the new pairing to import.
+func (m *Manager) letHistoryGo(session *Session) {
+	key := session.key().String()
+	for {
+		row, err := m.nextPendingHistory(key)
+		if err != nil {
+			if !errors.Is(err, sql.ErrNoRows) {
+				m.log.Errorf("Read the history kept for %s failed: %v", key, err)
+			}
+			return
+		}
+		if err := m.writeGap(session, m.historyLoss(session, row)); err != nil {
+			m.log.Errorf("History sync for %s not imported, and its gap with it: %v", key, err)
+			return
+		}
+		m.log.Warnf("History sync for %s let go with a gap: its pairing was replaced for another consumer", key)
+		if _, err := m.store.DB.Exec(`delete from bridge_history_pending where id = $1`, row.id); err != nil {
+			m.log.Errorf("Drop the history kept for %s failed: %v", key, err)
+			return
+		}
+	}
+}
+
+// unwrittenLoss is what the tries kept under a session's key stand for: messages
+// its device failed to write and left for WhatsApp to deliver again, which a
+// device replaced never is. Their chats are not kept, so the loss may be in any
+// chat; count is 0 when there are none.
+func (m *Manager) unwrittenLoss(ctx context.Context, key string) (loss, error) {
+	var (
+		count    int
+		from, to sql.NullInt64
+	)
+	if err := m.store.DB.QueryRowContext(ctx, `
+		select count(*), min(at), max(at) from bridge_intake_tries where address = $1`, key,
+	).Scan(&count, &from, &to); err != nil {
+		return loss{}, err
+	}
+	lost := loss{count: count, anyChat: true}
+	if from.Valid && from.Int64 > 0 {
+		lost.span(time.UnixMilli(from.Int64), time.UnixMilli(to.Int64))
+	}
+	return lost, nil
+}
+
 // importPending fetches and posts the session's kept history syncs until none is
 // left, the session is no longer the bridge's, or one cannot be fetched while the
 // session is offline (its next connection resumes). One that fails INTAKE_TRIES

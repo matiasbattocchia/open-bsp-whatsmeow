@@ -581,18 +581,33 @@ func windowHoursOr(hours int) time.Duration {
 // stay, and its stream: they are what its consumer is still owed, the word of the
 // logout among them.
 func (s *Store) ForgetAccount(ctx context.Context, deviceJID string, key sessionKey) error {
+	return s.forgetAccount(ctx, deviceJID, key, false)
+}
+
+// ForgetReplaced is ForgetAccount for a device its owner paired again, but for the
+// history syncs it kept and had yet to import: they are under the key the new
+// pairing keeps, which imports them (Manager.replace).
+func (s *Store) ForgetReplaced(ctx context.Context, deviceJID string, key sessionKey) error {
+	return s.forgetAccount(ctx, deviceJID, key, true)
+}
+
+func (s *Store) forgetAccount(ctx context.Context, deviceJID string, key sessionKey, keepHistory bool) error {
 	tx, err := s.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
 
-	for _, statement := range []struct{ query, arg string }{
+	statements := []struct{ query, arg string }{
 		{`delete from bridge_sessions where device_jid = $1`, deviceJID},
 		{`delete from bridge_profiles where account = $1`, key.String()},
-		{`delete from bridge_history_pending where address = $1`, key.String()},
 		{`delete from bridge_intake_tries where address = $1`, key.String()},
-	} {
+	}
+	if !keepHistory {
+		statements = append(statements, struct{ query, arg string }{
+			`delete from bridge_history_pending where address = $1`, key.String()})
+	}
+	for _, statement := range statements {
 		if _, err := tx.ExecContext(ctx, statement.query, statement.arg); err != nil {
 			return err
 		}

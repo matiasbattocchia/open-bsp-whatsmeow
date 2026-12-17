@@ -1083,17 +1083,37 @@ const UNLINK_WAIT = 30 * time.Second
 // its device is logged out, so the phone lists the new device alone. What the bridge
 // keeps for the session goes, as at a logout: a pairing starts with none of it. What
 // the old session still owes is kept: its outbox rows go to its own receiver, and its
-// stream stays the session's, read on from where its consumer was. A consumer the new
-// pairing does not reach (another delivery or receiver) hears logged_out, cause
-// "replaced", since nothing of the session reaches it any more; the same one hears only
-// the new pairing's connected.
+// stream stays the session's, read on from where its consumer was. So do the history
+// syncs it acknowledged and had yet to import, which the new pairing imports into the
+// stream it shares with the old one as its connection does (importHistory). The
+// messages its device failed to write never come back to a device logged out: they are
+// said with an intake gap in the shared stream. A consumer the new pairing does not
+// reach (another delivery or receiver) hears logged_out, cause "replaced", since
+// nothing of the session reaches it any more, after a gap for each of those syncs and
+// the gap for those messages; the same one hears only the new pairing's connected.
 func (m *Manager) replace(ctx context.Context, old, session *Session) {
 	m.log.Infof("Session %s paired again as %s: logging out %s", session.key(), session.DeviceJID, old.DeviceJID)
 	old.stopAwaiting()
+	unwritten, err := m.unwrittenLoss(ctx, old.key().String())
+	if err != nil {
+		m.log.Errorf("Read the messages %s's replaced device left unwritten failed: %v", old.key(), err)
+	}
+	sayUnwritten := func(to *Session) {
+		if unwritten.count == 0 {
+			return
+		}
+		if err := m.writeGap(to, unwritten.extra(gapIntake)); err != nil {
+			m.log.Errorf("%d message(s) %s's replaced device left unwritten are lost, and their gap with them: %v",
+				unwritten.count, old.key(), err)
+		}
+	}
 	if !old.sameConsumer(session) {
+		m.letHistoryGo(old)
+		sayUnwritten(old)
 		m.postSessionEvent(old, "logged_out", map[string]any{"cause": "replaced"})
 	}
-	if err := m.store.ForgetAccount(ctx, old.DeviceJID, old.key()); err != nil {
+	sayUnwritten(session)
+	if err := m.store.ForgetReplaced(ctx, old.DeviceJID, old.key()); err != nil {
 		m.log.Errorf("Forget %s's replaced device %s failed: %v", old.key(), old.DeviceJID, err)
 	}
 	if old.locked.Load() {
@@ -1243,7 +1263,11 @@ func (m *Manager) forget(ctx context.Context, session *Session) error {
 	}
 	m.mu.Unlock()
 
-	err := m.store.ForgetAccount(ctx, session.DeviceJID, session.key())
+	forgetAccount := m.store.ForgetAccount
+	if !held { // a pairing that replaced it imports the history the session kept
+		forgetAccount = m.store.ForgetReplaced
+	}
+	err := forgetAccount(ctx, session.DeviceJID, session.key())
 	if held { // a pairing that replaced it keeps the rule and the chats it has seen
 		if ruleErr := m.store.ForgetFilter(ctx, session.key().String()); ruleErr != nil {
 			err = errors.Join(err, fmt.Errorf("forget the rule: %w", ruleErr))

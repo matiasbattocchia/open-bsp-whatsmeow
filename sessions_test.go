@@ -154,6 +154,66 @@ func TestPairingANumberAgainReplacesItsSession(t *testing.T) {
 	}
 }
 
+// A pairing again keeps the history syncs the old pairing acknowledged and had yet
+// to import: for the same consumer the new pairing imports them into the stream
+// they share; to a consumer it does not reach each is said with a gap before
+// logged_out. A message the old device failed to write, which never comes back, is
+// an intake gap in the shared stream, and the old consumer's too. Catches the
+// replace dropping acknowledged history, and the tries of unwritten messages, in
+// silence.
+func TestAPairingAgainKeepsTheHistoryTheOldOneHadYetToImport(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		delivery string   // the new pairing's; the old one pulls
+		want     []string // the stream after the import
+	}{
+		{"for the same consumer", deliveryPull, []string{"gap/acme/intake", "connected/acme", "batch"}},
+		{"delivered elsewhere", deliveryPush, []string{"gap/acme/intake", "gap/acme/intake", "logged_out/acme/replaced"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m, _ := pullHarness(t)
+			old := heldSession(t, m, "acme", ownNumber, 1)
+			old.importing.Store(true) // its importer busy: the sync stays kept
+			handled(t, m, old, inlineHistory(t, "HS1", historyOf(anaJID)))
+			restore := failInserts(t, m.store, "hola")
+			if m.handleEvent(old, textFrom("M1", "hola")) {
+				t.Fatal("a message the stream refused was reported handled")
+			}
+			restore()
+
+			receiver := Receiver(m.stream)
+			if tc.delivery == deliveryPush {
+				receiver = m.openbsp.at("http://127.0.0.1:1")
+			}
+			paired := pairs(t, m, "acme", ownNumber, 2, tc.delivery, receiver)
+			m.importHistory(paired) // what its connection does
+			awaitImport(t, m.store)
+			key := paired.key().String()
+			if got := wordsOf(t, m.stream, key); !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("stream = %v, want %v", got, tc.want)
+			}
+			unwritten := 0
+			for _, item := range readStream(t, m.stream, key, "", 0) {
+				if item.Type == itemEvent && strings.Contains(string(item.Body), `"gap"`) {
+					if gap := gapOf(t, item); gap["count"] == float64(1) && gap["chats"] == nil {
+						unwritten++
+					}
+				}
+			}
+			if unwritten != 1 {
+				t.Errorf("the old device's unwritten message is said by %d gap(s) in the stream, want 1", unwritten)
+			}
+			if tc.delivery == deliveryPush {
+				var owed int
+				if err := m.store.DB.QueryRow(`select count(*) from bridge_outbox where address = $1 and payload like '%"gap"%'`,
+					key).Scan(&owed); err != nil || owed != 1 {
+					t.Errorf("the new consumer is owed %d gap(s) (%v), want the unwritten message's", owed, err)
+				}
+			}
+		})
+	}
+}
+
 // Two owners pairing one number are two sessions, each with its own device and its
 // own stream: the second pairing logs nothing out and replaces nothing, and one
 // consumer's reads acknowledge its own items and none of the other's.
