@@ -16,6 +16,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+      # what a release says it is (GET /capabilities' bridge) is contract.go's bridgeVersion,
+      # not the tag: a tag that names another version publishes nothing
+      - run: |
+          grep -Eq "^[[:space:]]*bridgeVersion[[:space:]]*= \"${GITHUB_REF_NAME#v}\"$" contract.go ||
+            { echo "contract.go's bridgeVersion is not ${GITHUB_REF_NAME#v}" >&2; exit 1; }
       # the newest 1.26 patch, as the Dockerfile's golang:1.26 builds: go.mod's 1.26.0 is
       # the floor the code needs, not the toolchain a release ships
       - uses: actions/setup-go@v7

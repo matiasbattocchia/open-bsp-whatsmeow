@@ -5,6 +5,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -108,6 +110,67 @@ func TestCapabilitiesNameTheContractServed(t *testing.T) {
 	}
 	if declared["contract"] != resp.Header.Get(contractHeader) || declared["platform"] != "whatsapp" {
 		t.Errorf("declared %v under header %q", declared, resp.Header.Get(contractHeader))
+	}
+}
+
+// documentedCapabilities is the WhatsApp declaration API.md shows under
+// GET /capabilities: the JSON block there whose platform is whatsapp.
+func documentedCapabilities(t *testing.T) map[string]any {
+	t.Helper()
+	doc, err := os.ReadFile("API.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, section, ok := strings.Cut(string(doc), "\n### GET /capabilities\n")
+	if !ok {
+		t.Fatal("API.md has no GET /capabilities section")
+	}
+	section, _, _ = strings.Cut(section, "\n### ")
+	for _, block := range strings.Split(section, "```json\n")[1:] {
+		block, _, _ = strings.Cut(block, "```")
+		var declared map[string]any
+		if err := json.Unmarshal([]byte(block), &declared); err != nil {
+			t.Fatalf("a capabilities block of API.md does not parse: %v\n%s", err, block)
+		}
+		if declared["platform"] == "whatsapp" {
+			return declared
+		}
+	}
+	t.Fatal("API.md shows no WhatsApp capabilities")
+	return nil
+}
+
+// What GET /capabilities serves is what API.md shows for WhatsApp, key for key,
+// all but the bridge's version. Catches a capability flipped in the code and not
+// in the document a consumer reads, or the other way round.
+func TestCapabilitiesAreWhatAPIMdShows(t *testing.T) {
+	m, _ := pullHarness(t)
+	server := httptest.NewServer((&Server{cfg: &Config{BridgeToken: "t"}, manager: m, log: waLog.Noop}).routes())
+	defer server.Close()
+
+	resp, data := contractCall(t, server, http.MethodGet, "/capabilities", "", "")
+	var served map[string]any
+	if err := json.Unmarshal(data, &served); err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("capabilities: %d %s", resp.StatusCode, data)
+	}
+	documented := documentedCapabilities(t)
+	for _, declared := range []map[string]any{served, documented} {
+		if bridge, _ := declared["bridge"].(string); !strings.HasPrefix(bridge, "open-bsp-whatsmeow/") {
+			t.Errorf("bridge is %q", declared["bridge"])
+		}
+		delete(declared, "bridge")
+	}
+	for key, value := range served {
+		if want, ok := documented[key]; !ok {
+			t.Errorf("%s is served and not in API.md: %v", key, value)
+		} else if !reflect.DeepEqual(value, want) {
+			t.Errorf("%s is served as %v, API.md shows %v", key, value, want)
+		}
+	}
+	for key, value := range documented {
+		if _, ok := served[key]; !ok {
+			t.Errorf("%s is in API.md and not served: %v", key, value)
+		}
 	}
 }
 

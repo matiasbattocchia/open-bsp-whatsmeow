@@ -30,9 +30,10 @@ open-bsp-whatsmeow ─►  whatsapp-web-webhook     (inbound messages)   │
 - **Inbound traffic outlives a failed post** — WhatsApp has the message acked
   before the bridge sees it, so every batch for `whatsapp-web-webhook` is
   written to `bridge_outbox` (same database) first. A lane per session posts
-  them oldest first, retrying an outage on a 1 s → 1 min ladder for 12 hours
-  and a 500 for 5 minutes; a 4xx is the receiver's final answer and is
-  dropped. A restart resumes every lane.
+  them oldest first, retrying an outage on a 1 s → 1 min ladder for the
+  session's window (12 hours unless it or `WINDOW_HOURS` says otherwise) and a
+  500 for 5 minutes; a 4xx is the receiver's final answer and is dropped. What
+  the window drops, a `gap` word says. A restart resumes every lane.
 - **No Supabase credentials** — the bridge only holds the shared
   `BRIDGE_TOKEN` and talks to the three edge functions over HTTP.
 - **One replica by design** — a WhatsApp session is a single WebSocket.
@@ -50,6 +51,9 @@ open-bsp-whatsmeow ─►  whatsapp-web-webhook     (inbound messages)   │
 | `EXIT_WITH_STDIN` | no     | Set: the bridge exits when its stdin closes, so a parent that holds the other end takes it along when it goes, however it goes |
 | `LOG_LEVEL`     | no       | Default `INFO`. Levels are colored on a terminal unless `NO_COLOR` is set |
 | `HISTORY_DAYS`  | no       | How many days of history a pairing that names no range asks the phone for, as a full sync. Default `60`. The request rides the pairing, so a number already paired keeps what it got |
+| `WINDOW_HOURS`  | no       | How long an item stays owed (unread in a pull session's stream, undelivered in a push session's outbox) for a session that asks no `window_hours` of its own. Default `12`, v0.3.0's. Past it the item is dropped and a `gap` word says so |
+| `WINDOW_MAX_HOURS` | no    | The longest window a session may ask; more is `422 invalid`. Default `168` (a week), and never shorter than `WINDOW_HOURS`. A pull session's unread media are kept with their items, so a longer window costs disk |
+| `DEVICE_NAME`   | no       | The name the phone lists the bridge under in Linked devices. Default `OpenBSP`. Fixed at pairing: a device already linked keeps its name |
 | `SEALER`        | no       | What seals each session's long-term keys: `kms`, `file`, or unset for none, as before. See [Sealing](#sealing) |
 | `SEALER_KMS_KEY` | with `kms` | The Cloud KMS key's resource name, `projects/<p>/locations/<l>/keyRings/<r>/cryptoKeys/<k>`. The process calls it with its application default credentials, which must be allowed to encrypt and decrypt with it |
 | `SEALER_KEY_FILE` | with `file` | A file holding a 32-byte key: raw, 64 hex digits or base64 (`openssl rand -base64 32`). Keep it off the disk the store is on |
@@ -76,13 +80,42 @@ they rely on the disk's own encryption.
 - **Keys that do not open are never used.** A session whose keys the sealer
   cannot open (the key file missing, the KMS refusing, `SEALER` removed while
   keys are sealed) is not connected: its state is `locked`, its consumer hears
-  `disconnected` with `cause: "keys_unavailable"` once, its calls answer
-  `503 keys_unavailable`, and the bridge tries again every 5 minutes. It is
-  never logged out, and its keys are never replaced.
-- **To remove a sealer,** stop the bridge, run `bridge unseal` with the same
-  `DATABASE_URL` and `SEALER*`, which writes the keys back in the clear, then
-  start without `SEALER`. It exits 1, and keeps sealed, any device whose keys
-  do not open.
+  `disconnected` with `cause: "keys_unavailable"` once, its calls that need
+  the keys answer `503 keys_unavailable` (its stream, rule and window work as
+  ever), and the bridge tries again every 5 minutes. It is never logged out,
+  and its keys are never replaced.
+- **To remove a sealer,** stop the bridge, run `bridge unseal` (the binary's
+  one subcommand) with the same `DATABASE_URL` and `SEALER*`, which writes the
+  keys back in the clear, then start without `SEALER`. It exits 1, and keeps
+  sealed, any device whose keys do not open.
+- **A locked session paired again** by its owner is replaced as any pairing
+  again is. Its device cannot be logged out without its keys, so the bridge
+  forgets it alone, and the phone lists it until WhatsApp retires it or the
+  person removes it.
+
+## Upgrading from v0.3.0
+
+- **The store migrates on its first open.** v0.4.0 moves each session's rows
+  under its new key, `<address>@<owner>` (the owner being the
+  `organization_id` it was paired with), and adds its own tables; there is no
+  step to run, and a consumer reads on from the cursor it holds. v0.3.0 does
+  not read the moved rows back, so keep a copy of the store if you may roll
+  back.
+- **Contract 1 consumers are unaffected.** A consumer that sends no
+  `Bridge-Contract: 2`, such as OpenBSP or a v0.3.0 pull client, gets v0.3.0's
+  routes, fields, plain-text errors and `503` for a rate limit, and the
+  12-hour window unless `WINDOW_HOURS` says otherwise. What contract 2 adds
+  (`session`, `chat_seen`, `gap`, `history_done`) rides along, and it ignores
+  what it does not know.
+- **Move to contract 2 before a second owner pairs a number.** Contract 1 names
+  a session by its number alone. Once two owners pair one number, those routes
+  answer `409 ambiguous_session` for it; contract 2's `<address>@<owner>` names
+  either.
+- **To seal an existing store,** set `SEALER` and its key and restart: the
+  start seals the keys of every session it finds, and dials them as before. A
+  seal that fails leaves those keys in the clear, working, until the next
+  start. From then on the sessions need the key: keep it, off the store's
+  disk. Without it they are locked, never lost ([Sealing](#sealing)).
 
 ## Deployment
 
@@ -106,7 +139,7 @@ DATABASE_URL=file:whatsmeow.db BRIDGE_TOKEN=change-me ./bridge-linux-amd64
 ```
 
 Each release is also an image, `ghcr.io/matiasbattocchia/open-bsp-whatsmeow:<tag>`
-(for example `:v0.3.0`), built from the Dockerfile for `linux/amd64` and
+(for example `:v0.4.0`), built from the Dockerfile for `linux/amd64` and
 `linux/arm64`; pin it by its digest to run exactly what was released.
 
 Self-hosters can use docker-compose, building from source as below, or with
@@ -132,12 +165,12 @@ services:
 The bridge's HTTP API is [API.md](API.md), bridge contract 2, which it shares
 with open-bsp-gotd, its Telegram twin: sessions keyed by owner and number, the
 stream filter, `chat_seen`, the read family, gaps, idempotent sends and the
-capabilities that say where the two platforms differ. v0.4.0 is built to serve
-it. v0.3.0 serves contract 1, the routes below, which contract 2 keeps
-unchanged for a consumer that does not send `Bridge-Contract: 2`. They name a
-session by its number, `{address}`, which keeps working while one owner holds
-the number and answers `409` once two do; contract 2's `<address>@<owner>`
-names either. What follows is what is WhatsApp's own in them.
+capabilities (`GET /capabilities`) that say where the two platforms differ.
+It also serves contract 1, what v0.3.0 served, unchanged for a consumer that
+does not send `Bridge-Contract: 2`: the routes below. They name a session by
+its number, `{address}`, which keeps working while one owner holds the number
+and answers `409` once two do; contract 2's `<address>@<owner>` names either.
+What follows is what is WhatsApp's own in them.
 
 - `POST /dispatch` — called by `whatsapp-web-dispatcher`;
   `{type: "message"|"status", record, media_url?}` → `{external_id, status,
@@ -241,15 +274,15 @@ webhook batches, the media they name, profile pictures, session events.
 `type: "event"`'s is what `POST /whatsapp-web-management/sessions/events`
 carries.
 
-How the stream is read and acknowledged (`POST /sessions/{address}/pull`), and
-how a medium's `uri` resolves (`GET /sessions/{address}/media/<id>`), is
+How the stream is read and acknowledged (`POST /sessions/{session}/pull`), and
+how a medium's `uri` resolves (`GET /sessions/{session}/media/<id>`), is
 [API.md](API.md#pull)'s Pull and Media. What is WhatsApp's own:
 
 - A medium over 50 MB is a `media_placeholder` with the reason. A picture goes
   with the profile that carries it, so a pull session's profile carries its
   picture every time, where a push session's reuses what the receiver kept.
-- An item unread for 12 hours is dropped and logged, as a push session's
-  undelivered batch is.
+- An item unread past its session's window is dropped, as a push session's
+  undelivered batch is, and a `gap` word in its place says so.
 - Pairing, `/dispatch` and the rest are the same for either delivery; a pull
   session's `media_url` must be absolute, having no receiver to resolve a
   relative one against.
@@ -424,12 +457,16 @@ news of the silence.
 
 ```bash
 go build ./...   # or: docker build .
+go test ./...    # TEST_POSTGRES_URL=postgres://… runs the sealing tests on Postgres too
 ./dist.sh        # a release's binaries and SHA256SUMS, in dist/
 ```
 
 A release is a tag: pushing `v<version>` runs the tests and publishes
 `dist.sh`'s files as the GitHub release of that tag, then pushes the
-Dockerfile's image of that tag to GHCR.
+Dockerfile's image of that tag to GHCR. The version a build says it is
+(`GET /capabilities`' `bridge`) is `bridgeVersion` in `contract.go`, the same
+in a binary, an image or a `go build`: set it before tagging, and a tag that
+names another version publishes nothing.
 
 ## Credits
 

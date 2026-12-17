@@ -3,8 +3,8 @@
 What the bridge posts to its consumers, and what each consumer does with it.
 Two consumers read it: OpenBSP (`generic-webhook` and `whatsapp-web-management`
 in open-bsp-api) and liquen (`src/connect/whatsapp/ingest.ts`). What the bridge
-takes from them (`/dispatch`, `/sessions`, `/groups`, `/contacts`) is in the
-README's HTTP API.
+takes from them (`/dispatch`, `/sessions`, the reads) is [API.md](API.md),
+bridge contract 2, and what is WhatsApp's own in it the README's HTTP API.
 
 The tables below are the reference. A change to what the bridge posts, or to
 what a consumer does with it, changes its row in the same commit. A cell marked
@@ -20,13 +20,14 @@ what a consumer does with it, changes its row in the same commit. A cell marked
   goes with `folder=pictures`: a message holds a medium, a profile its picture,
   and the receiver keeps each while its holder does.
 - `POST /whatsapp-web-management/sessions/events`: a session's lifecycle word,
-  posted directly.
+  posted directly; `gap` and `history_done` go through the outbox, in their
+  place among the batches.
 
 That is push, how the wire travels to a consumer that takes connections. The
 other way is pull: a session paired with `delivery: "pull"` posts nothing, and
 the same three wait in the bridge as one stream, in the order they happened,
 the lifecycle words among the batches, until its consumer reads them
-(`POST /sessions/{address}/pull`, in the README). An item is a batch or a
+(`POST /sessions/{session}/pull`, API.md's Pull). An item is a batch or a
 lifecycle word, its body what push would have posted; a medium's `uri` is a URL
 the consumer fetches from the bridge with its bearer, there until the item
 naming it is read. Everything below holds the same either way.
@@ -136,6 +137,8 @@ The bridge sends each field when it knows it.
 | `content.forwarded` | stored | stored (`payload.action: forward`) |
 | `content.re_message_id` | stored | stored (`payload.ref_external_id`) |
 | Batch `history` | ignored: the explicit `status` keeps history inert | used: lines marked backfill; a self-only number's history lands nothing |
+| Batch `session`, the session it is of, `<address>@<owner>` | ignored: an unknown field | ignored: an unknown field |
+| Batch `request`: the history request a history batch answers (API.md, History) | ignored: an unknown field; the batch is history like any other | ignored: an unknown field; its lines are backfill like any history's |
 
 ## Actions on messages (content)
 
@@ -201,11 +204,15 @@ What the bridge takes from these events and does not send:
 | `connected` on pairing, also of a number its owner held, whose old session it replaces | sends | used: the account connected | used: `connected` |
 | `connected` on a reconnect (no `device_jid`) | sends | used: lifts a `replaced` or `outdated` issue, nothing else, and not while another organization has the number connected | used: `connected` |
 | `disconnected` | sends | ignored: whatsmeow reconnects by itself | used: `unavailable` |
+| `disconnected` with `cause: "keys_unavailable"`, once, for a session whose keys do not open (locked, API.md, Sealing) | sends | ignored, as any `disconnected` | used: `unavailable`; `cause` ignored |
 | `logged_out`, also to the consumer of a session its owner paired again to deliver elsewhere (`cause: "replaced"`), before that pairing's `connected` | sends | used: disconnected, with an issue | used: `signed_out` |
 | `temporary_ban` | sends | used: disconnected, with an issue | used: `suspended` |
 | `replaced` (`StreamReplaced`), two minutes later, unless the process ended or reconnected | sends | used: disconnected, with the issue `replaced` | used: `unavailable` |
 | `client_outdated` (`ClientOutdated`), once a process | sends | used: disconnected, with the issue `outdated` | used: `failing` |
 | `profile`: the account's own, `extra.profile` in a person's profile's shape, read when the session connects, daily since, and when WhatsApp says its picture or about changed (`Picture`, `UserAbout`) | sends, the picture's thumbnail through `/media` | used: `organizations_addresses.extra.profile`, the picture in storage | ignored |
+| `gap`: items lost, `extra` `cause` (`window`, `intake`), `from`, `to`, `count`, `chats` (API.md, Gaps), in its place among the batches, through the outbox for push | sends | ignored: an unknown word | ignored: an unknown word |
+| `history_done`: a history request ended, `extra` `request`, `chat`, `messages`, `reason` (API.md, History), after the request's batches | sends | ignored: an unknown word | ignored: an unknown word |
+| `session` and `owner` on every word | sends | ignored: unknown fields; `organization_id` and `address` name the session | ignored: unknown fields |
 | A word the consumer does not know | | ignored | ignored |
 
 ## whatsmeow events the bridge takes with nothing to post

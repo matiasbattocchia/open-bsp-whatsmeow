@@ -176,7 +176,13 @@ sent nothing. `capability` comes with `501`.
 | 501 | `unsupported` | The capability named is not this bridge's |
 | 503 | `not_connected` | The session has no link right now; nothing was sent |
 | 503 | `keys_unavailable` | The session's keys do not open ([Sealing](#sealing)) |
+| 503 | `filter_unavailable` | The session's rule is kept but cannot be read, so a send or a history request cannot be judged; nothing was done ([How a rule judges](#how-a-rule-judges)) |
 | 503 | `standby` | Another process holds the store ([One process per store](#one-process-per-store)) |
+
+A refusal with no code of its own carries its status's: `forbidden` (403),
+`not_found` (404), `refused` (406), `conflict` (409), `internal` (500),
+`upstream` (502), `unavailable` (503), else `error`. A platform's refusal of a
+room write passes its status through ([Rooms](#rooms)).
 
 ## Sessions
 
@@ -343,9 +349,13 @@ Where `delivery` has `push`, a session's batches are posted to its receiver
 (`POST <receiver>/whatsapp-web-webhook` on open-bsp-whatsmeow, the OpenBSP
 shape), its media before them, and its words to
 `<receiver>/whatsapp-web-management/sessions/events`. A batch is written to an
-outbox first, and posted oldest first per session, retried until the window
-ends; a `4xx` is the receiver's final answer. Everything else in this document
-holds for push the same as for pull, `chat_seen` and `gap` included.
+outbox first, and posted oldest first per session; one waiting out a retry lets
+younger ones by. An outage (no answer, `408`, `429`, `502`, `503`, `504`) is
+retried until the window ends, a `500` for 5 minutes; any other answer is the
+receiver's final one. `gap` and `history_done` ride the outbox in their place
+among the batches; the other words are posted once, as they happen. Everything
+else in this document holds for push the same as for pull, `chat_seen` and
+`gap` included.
 
 ### Pull
 
@@ -447,9 +457,11 @@ loss is found:
 | `intake` | both | Traffic the bridge received and could not write, after its retries |
 | `too_long` | Telegram | The server's catch-up after an outage was cut short |
 
-- `from` and `to` bound when the lost traffic happened. `chats` names the chats
-  it was in, when the bridge knows; absent means any chat. At most 100 chats,
-  with `chats_truncated: true` past that.
+- `from` and `to` bound the loss: when the lost items were queued (`window`),
+  or when the lost traffic happened (`intake`). `count` is how many items
+  (`window`) or lines (`intake`) were lost, absent when the bridge cannot tell.
+  `chats` names the chats it was in, when the bridge knows; absent means any
+  chat. At most 100 chats, with `chats_truncated: true` past that.
 - A gap is appended when the loss is found, so it may follow items newer than
   what it names.
 - Recovery is the consumer's: it re-reads the chats it admits through
@@ -509,7 +521,9 @@ In order, the first that applies decides:
 No rule: everything passes. A rule that exists but cannot be read stops the
 session's intake until it can be, as a failed write does
 ([Intake and delivery guarantees](#intake-and-delivery-guarantees)): nothing is
-judged without it, and nothing is lost for it.
+judged without it. Messages wait for it, uncounted; what the platform takes as
+delivered on receipt ends in an `intake` gap if the rule does not read in time.
+A send or a history request meanwhile answers `503 filter_unavailable`.
 
 A watch on a WhatsApp direct chat matches the chat under its number and under
 its LID, whichever the bridge knows it by; a consumer may list both.
@@ -627,8 +641,9 @@ Conventions:
   cannot address is `404 unknown_peer` (on Telegram, one it has never met, so it
   holds no access hash). Neither is `unknown_session`.
 - **Reads keep nothing.** A read answers what the consumer asked for, filter or
-  not, and stores nothing in the stream. Only a history *request* is intake, and
-  answers `409 outside_filter` for a chat the rule refuses.
+  not, and stores nothing in the stream but the profile a person's read posts
+  on the contacts feed ([People](#people)). Only a history *request* is intake,
+  and answers `409 outside_filter` for a chat the rule refuses.
 
 ### People
 
@@ -647,9 +662,11 @@ a native id (`people.kinds`), or `self` for the account itself:
 ```
 
 `profile` is the shape the contacts feed carries as `extra.profile`, read
-afresh, and posted on the contacts feed too. Each field is present where the
-platform has it: WhatsApp adds `verified_name`, `verified_level`, `lid` and
-`devices`; Telegram adds `visibility: {personal, min, contact, mutual}`.
+afresh, and posted on the contacts feed too (`self`'s is the `profile` word's,
+and posts nothing). Its fields are the platform's: WhatsApp adds
+`verified_name`, `verified_level`, `lid` and `devices`, and sends every field,
+empty when WhatsApp says nothing, so a read replaces the one before it whole;
+Telegram adds `visibility: {personal, min, contact, mutual}`.
 `on_platform: false` answers a number with no account behind it.
 
 `GET /sessions/{session}/people/{peer}/picture?size=small|large` answers the
@@ -667,7 +684,8 @@ picture's bytes, with `Picture-Id`, or `404 {code: "no_picture"}`.
 
 `chats.list` says what it covers: `all`, every chat the account has; `seen`,
 every group the account is in plus each other chat the bridge has seen since
-pairing. The list is ordered by address, which no traffic moves, so a chat
+pairing (a WhatsApp channel the account only follows is no chat, and is left
+out). The list is ordered by address, which no traffic moves, so a chat
 active between two pages' reads is neither skipped nor answered twice.
 
 `GET /sessions/{session}/chats/{chat}` answers one chat's facts: `address`,
@@ -768,9 +786,9 @@ group's size by:
 | Read | When | WhatsApp | Telegram |
 |---|---|---|---|
 | A person's profile, onto the contacts feed | First meeting (their message, or the account's own to them); when the platform says their picture or about changed | yes, 20 people every 10 s | yes, spaced per account |
-| The account's own profile, as the `profile` word | On connect, daily, on change | yes | yes |
+| The account's own profile, as the `profile` word | On its first connect in a process, daily, on change | yes | yes |
 | A group's facts, stamped on its lines | First line in a process; after a change | yes | yes; a channel's count at most daily |
-| Every group the account is in, with its member count, so the filter knows group sizes from the start | On connect, at most daily | yes | none |
+| Every group the account is in, with its member count, so the filter knows group sizes from the start | On connect, at most daily | yes | none needed: every update carries its basic group with the member count, and `watch_only.broadcast` needs none for a channel |
 | Channel roles | A channel's first post | yes | yes |
 | Names of peers an update cites by id alone | On the update | none | yes |
 | A reaction's full list of reactors | When the platform sends counts only | none | yes |
@@ -825,8 +843,8 @@ respelled number, an `@handle`); either admitted is enough.
 | has not been seen | Sends, and keeps the answer |
 | is still running | `409 in_flight`, `Retry-After: 1` |
 | was answered `2xx` | The same answer, with `Idempotent-Replayed: true`; nothing is sent |
-| was answered `422` | The same answer: the same send fails the same way |
-| was answered `409 outside_filter`, `429` or `503` | Sends again: nothing went out the first time |
+| was answered `422` | The same answer, with `Idempotent-Replayed: true`: the same send fails the same way |
+| was answered anything else (`409 outside_filter`, `429`, `503`, …) | Sends again: nothing went out the first time |
 | comes with another body | `422 key_reused` |
 
 The platform's own send id is derived from the key: Telegram's `random_id`,
@@ -836,11 +854,13 @@ answer and the echo carry one external id.
 
 ### Errors
 
-`404 unknown_session`; `409 outside_filter`, `in_flight` or (`POST /dispatch`
-only) `ambiguous_session`; `422 invalid`, `refused` or `key_reused`; `429
-rate_limited`; `503 not_connected` or `keys_unavailable`. Every `409`, `422`,
-`429` and `503` means this call sent nothing. Without `Bridge-Contract: 2`, a
-rate limit is `503`, as in contract 1.
+`400 bad_request` (a body or a key that cannot be read); `404
+unknown_session`; `409 outside_filter`, `in_flight` or, for a session named by
+its number alone, `ambiguous_session`; `422 invalid`, `refused` or
+`key_reused`; `429 rate_limited`; `503 not_connected`, `keys_unavailable`,
+`filter_unavailable` or `unavailable` (a medium that could not be fetched or
+uploaded). Every `409`, `422`, `429` and `503` means this call sent nothing.
+Without `Bridge-Contract: 2`, a rate limit is `503`, as in contract 1.
 
 ## Media
 
@@ -886,7 +906,8 @@ silence.
 One event that can never be written (its conversion fails every time) is
 dropped after five tries, with an `intake` gap naming its chat, so it never
 holds up the events behind it. A history sync let go the same way names the
-chats it held and, when it was fetched, how many messages.
+chats it held and how many messages when it was fetched; one never fetched
+names only when, in any chat.
 
 A consumer deduplicates:
 
@@ -940,9 +961,13 @@ operator chooses it:
 - **Keys that do not open are never used.** A session whose keys the sealer
   cannot open (a key file missing, the KMS refusing) is not connected: its state
   is `locked`, its consumer hears `disconnected` with `cause:
-  "keys_unavailable"` once, its calls answer `503 keys_unavailable`, and the
-  bridge tries again every 5 minutes. It is never logged out, its keys never
-  replaced: connecting without them would cost the session.
+  "keys_unavailable"` once, its calls that need the keys (sends, reads, a
+  logout) answer `503 keys_unavailable`, and the bridge tries again every 5
+  minutes. Its stream, rule and window are read and written as ever. It is
+  never logged out, its keys never replaced: connecting without them would
+  cost the session. Only its owner pairing the number again ends it, as any
+  pairing again does, and the bridge then forgets its device, which cannot be
+  logged out without its keys.
 
 ### One process per store
 
@@ -1000,8 +1025,8 @@ not declared, it answers `501`.
 
 ## Lifecycle words
 
-Each word is a stream item of `type: "event"` (posted to the receiver for push),
-in its place among the batches.
+Each word is a stream item of `type: "event"`, in its place among the batches;
+for push it is posted to the receiver ([Push](#push)).
 
 | Word | `extra` | WhatsApp | Telegram |
 |---|---|---|---|
@@ -1026,13 +1051,14 @@ refused.
 A bridge that served contract 1 keeps serving it, so a consumer moves to
 contract 2 when it chooses:
 
-- **Its routes stay:** `POST /dispatch`, `GET /sessions/{address}`,
-  `DELETE /sessions/{address}`, `POST /sessions/{address}/pull`,
-  `GET /sessions/{address}/media/{id}`, `GET /contacts/{address}`,
-  `GET /profiles/{address}/{peer}`, and `/groups/{address}`. They name a session
-  by address while one owner holds it ([Naming a session](#naming-a-session)).
+- **Its routes stay:** `POST /sessions`, `GET /sessions/pending/{id}`,
+  `POST /dispatch`, `GET /sessions/{address}`, `DELETE /sessions/{address}`,
+  `POST /sessions/{address}/pull`, `GET /sessions/{address}/media/{id}`,
+  `GET /contacts/{address}`, `GET /profiles/{address}/{peer}`, and
+  `/groups/{address}`. They name a session by address while one owner holds it
+  ([Naming a session](#naming-a-session)).
 - **Without `Bridge-Contract: 2`** their errors are plain text, and a rate limit
-  is `503`.
+  is `503`; `/groups` passes WhatsApp's own refusal through, as v0.3.0 did.
 - **Its fields stay:** `organization_id` beside `owner`, `session_id` beside
   `pairing`, `device_jid` on `connected`, `connected` and `logged_in` on a
   session.
@@ -1065,5 +1091,6 @@ Choices this draft makes that no decision settled, each with why.
 7. **`watch_only.broadcast` on WhatsApp applies to channels the account runs**,
    the only ones that arrive (followed channels are dropped as no
    conversation): one rule means the same on both bridges.
-8. **open-bsp-gotd pulls only** in its first release: nothing needs push on
-   Telegram yet, and the `delivery` capability lets it come later.
+8. **open-bsp-gotd pulls only** in its first release. Push, for OpenBSP,
+   follows in a later release, and its `delivery` capability says so when it
+   does.
