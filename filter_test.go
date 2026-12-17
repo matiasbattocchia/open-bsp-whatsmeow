@@ -1,0 +1,467 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+
+	"go.mau.fi/whatsmeow/types"
+	"go.mau.fi/whatsmeow/types/events"
+	waLog "go.mau.fi/whatsmeow/util/log"
+)
+
+// ruleOf is a rule as a consumer writes it, compiled.
+func ruleOf(t *testing.T, raw string) *filterRule {
+	t.Helper()
+	var rule filterRule
+	if err := json.Unmarshal([]byte(raw), &rule); err != nil {
+		t.Fatalf("rule %s: %v", raw, err)
+	}
+	if err := rule.compile(); err != nil {
+		t.Fatalf("rule %s: %v", raw, err)
+	}
+	return &rule
+}
+
+// storedRevision is the revision of the rule kept under key, "" for none, read
+// through st's cache and through a store that never cached it: a rule kept in
+// memory alone answers the first and not the second.
+func storedRevision(t *testing.T, st *Store, key string) string {
+	t.Helper()
+	revisions := [2]string{}
+	for i, store := range []*Store{st, {DB: st.DB}} {
+		rule, err := store.Filter(context.Background(), key)
+		if err != nil {
+			t.Fatalf("Filter(%s): %v", key, err)
+		}
+		if rule != nil {
+			revisions[i] = rule.Revision
+		}
+	}
+	if revisions[0] != revisions[1] {
+		t.Fatalf("the rule of %s is %q in the cache and %q in the store", key, revisions[0], revisions[1])
+	}
+	return revisions[0]
+}
+
+// The judge, step by step, in API.md's order. Each row is a way a rule can let
+// through what it should refuse, or refuse what it should let through.
+func TestTheJudgeFollowsTheRuleInOrder(t *testing.T) {
+	const (
+		group   = "120363000000000001@g.us"
+		channel = "120363000000000009@newsletter"
+		list    = "1765965000@broadcast"
+		person  = "5491166660200"
+		lid     = "102030405060708@lid"
+	)
+	all50 := `{"revision": "a", "mode": "all", "watch_only": {"broadcast": true, "min_members": 50}}`
+	traffic := func(kind chatKind, members int, refs ...string) filterItem {
+		return filterItem{kind: kind, members: members, refs: refs}
+	}
+	membership := func(item filterItem) filterItem {
+		item.line = lineMembership
+		return item
+	}
+	for _, tc := range []struct {
+		name string
+		rule string // "" for none
+		item filterItem
+		want filterVerdict
+	}{
+		{"with no rule a large group passes", "",
+			traffic(chatGroup, 600, group), admitNoRule},
+		{"a gap passes a rule that refuses everything", `{"revision": "a", "mode": "none", "ignore": ["` + group + `"]}`,
+			filterItem{line: lineAlways, kind: chatGroup, refs: []string{group}}, admitAlways},
+		{"ignore beats watch", `{"revision": "a", "mode": "all", "watch": ["` + person + `"], "ignore": ["` + person + `"]}`,
+			traffic(chatDirect, 0, person), refuseIgnored},
+		{"ignore beats watch on a membership line", `{"revision": "a", "mode": "all", "watch": ["` + group + `"], "ignore": ["` + group + `"]}`,
+			membership(traffic(chatGroup, 3, group)), refuseIgnored},
+		{"a watched chat passes mode none", `{"revision": "a", "mode": "none", "watch": ["` + person + `"]}`,
+			traffic(chatDirect, 0, person), admitWatched},
+		{"mode none refuses what it does not watch", `{"revision": "a", "mode": "none", "watch": ["` + group + `"]}`,
+			traffic(chatDirect, 0, person), refuseMode},
+		{"mode all admits an unwatched person", all50,
+			traffic(chatDirect, 0, person), admitMode},
+		{"a group past min_members under mode all is refused unless watched", all50,
+			traffic(chatGroup, 60, group), refuseWatchOnly},
+		{"a group of exactly min_members is refused", all50,
+			traffic(chatGroup, 50, group), refuseWatchOnly},
+		{"a group under min_members passes", all50,
+			traffic(chatGroup, 49, group), admitMode},
+		{"a large group watched passes", `{"revision": "a", "mode": "all", "watch": ["` + group + `"], "watch_only": {"min_members": 50}}`,
+			traffic(chatGroup, 60, group), admitWatched},
+		{"a join in that large group still passes", all50,
+			membership(traffic(chatGroup, 60, group)), admitMode},
+		{"a join under mode none is judged by the lists", `{"revision": "a", "mode": "none"}`,
+			membership(traffic(chatGroup, 3, group)), refuseMode},
+		{"a group whose size is unknown passes", all50,
+			traffic(chatGroup, 0, group), admitMode},
+		{"min_members 0 is no limit", `{"revision": "a", "mode": "all", "watch_only": {"min_members": 0}}`,
+			traffic(chatGroup, 5000, group), admitMode},
+		{"a channel under broadcast is refused unless watched", all50,
+			traffic(chatChannel, 0, channel), refuseWatchOnly},
+		{"a watched channel passes broadcast", `{"revision": "a", "mode": "all", "watch": ["` + channel + `"], "watch_only": {"broadcast": true}}`,
+			traffic(chatChannel, 0, channel), admitWatched},
+		{"a channel passes while broadcast is off", `{"revision": "a", "mode": "all", "watch_only": {"min_members": 50}}`,
+			traffic(chatChannel, 0, channel), admitMode},
+		{"broadcast refuses no broadcast list", all50,
+			traffic(chatList, 0, list), admitMode},
+		{"a LID-addressed DM matches a watch by number", `{"revision": "a", "mode": "none", "watch": ["` + person + `"]}`,
+			traffic(chatDirect, 0, person, lid), admitWatched},
+		{"a DM by number matches a watch by LID", `{"revision": "a", "mode": "none", "watch": ["` + lid + `"]}`,
+			traffic(chatDirect, 0, person, lid), admitWatched},
+		{"an ignored person writing from their LID is refused", `{"revision": "a", "mode": "all", "ignore": ["` + person + `"]}`,
+			traffic(chatDirect, 0, lid, person), refuseIgnored},
+		{"a number watched with its + matches", `{"revision": "a", "mode": "none", "watch": ["+` + person + `"]}`,
+			traffic(chatDirect, 0, person), admitWatched},
+		{"a number watched as a JID matches", `{"revision": "a", "mode": "none", "watch": ["` + person + `@s.whatsapp.net"]}`,
+			traffic(chatDirect, 0, person), admitWatched},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var rule *filterRule
+			if tc.rule != "" {
+				rule = ruleOf(t, tc.rule)
+			}
+			if got := rule.admit(tc.item); got != tc.want {
+				t.Errorf("admit = %s, want %s", got, tc.want)
+			}
+		})
+	}
+}
+
+// What intake knows of a direct chat is the JID the event names it by, a number
+// or a LID, and sometimes the other one beside it. A watch names the person
+// either way, so the judge must see both spellings: the store's LID map fills
+// the one the event left out.
+func TestADirectChatIsJudgedUnderItsNumberAndItsLID(t *testing.T) {
+	ctx := context.Background()
+	st := openStore(t, filepath.Join(t.TempDir(), "bridge.db"))
+	device := linkedDevice(t, st, "5491155550100", 1)
+	mapped := types.NewJID("102030405060708", types.HiddenUserServer)
+	phone := types.NewJID("5491166660200", types.DefaultUserServer)
+	if err := device.LIDs.PutLIDMapping(ctx, mapped, phone); err != nil {
+		t.Fatalf("PutLIDMapping: %v", err)
+	}
+	session := &Session{Client: newClient(device, waLog.Noop), OrganizationID: "acme", Address: "5491155550100"}
+	m := &Manager{store: st, log: waLog.Noop}
+	unmapped := types.NewJID("120460981321756", types.HiddenUserServer)
+	stranger := types.NewJID("5491177770300", types.DefaultUserServer)
+
+	for _, tc := range []struct {
+		name      string
+		rule      string
+		chat, alt types.JID
+		want      filterVerdict
+	}{
+		{"a LID-addressed DM matches a watch by number", `{"revision": "a", "mode": "none", "watch": ["5491166660200"]}`,
+			mapped, types.JID{}, admitWatched},
+		{"a DM by number matches a watch by LID", `{"revision": "a", "mode": "none", "watch": ["102030405060708@lid"]}`,
+			phone, types.JID{}, admitWatched},
+		{"an ignored person writing from their LID is refused", `{"revision": "a", "mode": "all", "ignore": ["5491166660200"]}`,
+			mapped, types.JID{}, refuseIgnored},
+		{"the number the event carries beside a LID the map lacks matches", `{"revision": "a", "mode": "none", "watch": ["5491177770300"]}`,
+			unmapped, stranger, admitWatched},
+		{"a device's JID is its person's", `{"revision": "a", "mode": "none", "watch": ["5491166660200"]}`,
+			types.JID{User: "102030405060708", Device: 7, Server: types.HiddenUserServer}, types.JID{}, admitWatched},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := st.SaveFilter(ctx, session.key().String(), ruleOf(t, tc.rule), nil); err != nil {
+				t.Fatalf("SaveFilter: %v", err)
+			}
+			got, err := m.judgeChat(session, tc.chat, tc.alt, lineTraffic)
+			if err != nil || got != tc.want {
+				t.Errorf("judgeChat(%s, %s) = %s, %v; want %s", tc.chat, tc.alt, got, err, tc.want)
+			}
+		})
+	}
+}
+
+// watch_only's min_members judges a group by the facts the session keeps of it,
+// which intake holds without a read: once read, a large group is refused; before
+// it is read, or once WhatsApp said it changed, its size is unknown and it passes.
+func TestAGroupIsSizedByItsKeptFacts(t *testing.T) {
+	rule := ruleOf(t, `{"revision": "a", "mode": "all", "watch_only": {"min_members": 50}}`)
+	group := types.NewJID("120363000000000001", types.GroupServer)
+	session := &Session{}
+	judge := func() filterVerdict {
+		t.Helper()
+		item, err := session.filterChat(group, types.JID{}, lineTraffic)
+		if err != nil {
+			t.Fatalf("filterChat: %v", err)
+		}
+		return rule.admit(item)
+	}
+
+	if got := judge(); got != admitMode {
+		t.Errorf("never read: %s, want it admitted", got)
+	}
+	session.noteGroup(&types.GroupInfo{JID: group, ParticipantCount: 60})
+	if got := judge(); got != refuseWatchOnly {
+		t.Errorf("read as 60 members: %s, want refused by watch_only", got)
+	}
+	session.forgetGroup(group.String())
+	if got := judge(); got != admitMode {
+		t.Errorf("forgotten: %s, want it admitted", got)
+	}
+}
+
+// filterServer is a bridge holding one pull session, on the routes.
+func filterServer(t *testing.T) (*Manager, *Session, *httptest.Server) {
+	t.Helper()
+	m, session := pullHarness(t)
+	server := httptest.NewServer((&Server{cfg: &Config{BridgeToken: "t"}, manager: m, log: waLog.Noop}).routes())
+	t.Cleanup(server.Close)
+	return m, session, server
+}
+
+// A rule written is kept in the store, not in the process alone, answered as
+// written, and its revision echoed where a consumer looks for it: on every pull
+// and on the session.
+func TestARuleWrittenIsKeptAndEchoed(t *testing.T) {
+	m, session, server := filterServer(t)
+	path := "/sessions/" + session.key().String()
+
+	if resp, data := contractCall(t, server, http.MethodGet, path+"/filter", "", ""); resp.StatusCode != http.StatusOK ||
+		strings.TrimSpace(string(data)) != `{"revision":null}` {
+		t.Fatalf("no rule yet: %d %s", resp.StatusCode, data)
+	}
+
+	rule := `{"revision": "9f2c41d0", "mode": "all", "watch": ["120363000000000001@g.us"], "ignore": ["5491166660200"],
+		"watch_only": {"broadcast": true, "min_members": 50}}`
+	resp, data := contractCall(t, server, http.MethodPut, path+"/filter", "", rule)
+	if resp.StatusCode != http.StatusOK || strings.TrimSpace(string(data)) != `{"revision":"9f2c41d0"}` {
+		t.Fatalf("PUT: %d %s", resp.StatusCode, data)
+	}
+	if got := storedRevision(t, m.store, session.key().String()); got != "9f2c41d0" {
+		t.Errorf("the store keeps revision %q", got)
+	}
+
+	_, data = contractCall(t, server, http.MethodGet, path+"/filter", "", "")
+	var got filterRule
+	if _ = json.Unmarshal(data, &got); got.Revision != "9f2c41d0" || got.Mode != modeAll ||
+		len(got.Watch) != 1 || len(got.Ignore) != 1 || !got.WatchOnly.Broadcast || got.WatchOnly.MinMembers != 50 {
+		t.Errorf("GET answers %s", data)
+	}
+
+	_, data = contractCall(t, server, http.MethodPost, path+"/pull", "", `{"wait": 0}`)
+	var answer pullAnswer
+	if _ = json.Unmarshal(data, &answer); answer.FilterRevision == nil || *answer.FilterRevision != "9f2c41d0" {
+		t.Errorf("the pull echoes %s", data)
+	}
+	_, data = contractCall(t, server, http.MethodGet, path, "", "")
+	var status SessionStatus
+	if _ = json.Unmarshal(data, &status); status.FilterRevision == nil || *status.FilterRevision != "9f2c41d0" {
+		t.Errorf("the session echoes %s", data)
+	}
+}
+
+// Two writers racing: the one that names the revision it read is refused once the
+// other wrote, and nothing it sent is kept. Without if_revision the last write wins.
+func TestIfRevisionRefusesAStaleWriter(t *testing.T) {
+	m, session, server := filterServer(t)
+	path := "/sessions/" + session.key().String() + "/filter"
+	put := func(body string) (int, string) {
+		t.Helper()
+		resp, data := contractCall(t, server, http.MethodPut, path, "", body)
+		var refusal struct{ Code string }
+		_ = json.Unmarshal(data, &refusal)
+		return resp.StatusCode, refusal.Code
+	}
+
+	if status, code := put(`{"revision": "b", "mode": "all", "if_revision": "a"}`); status != http.StatusConflict || code != "revision_conflict" {
+		t.Errorf("if_revision with no rule kept: %d %s", status, code)
+	}
+	if status, _ := put(`{"revision": "a", "mode": "none"}`); status != http.StatusOK {
+		t.Fatalf("an unconditioned write: %d", status)
+	}
+	if status, _ := put(`{"revision": "b", "mode": "all", "if_revision": "a"}`); status != http.StatusOK {
+		t.Fatalf("the first writer: %d", status)
+	}
+	if status, code := put(`{"revision": "c", "mode": "none", "if_revision": "a"}`); status != http.StatusConflict || code != "revision_conflict" {
+		t.Errorf("the stale writer: %d %s", status, code)
+	}
+	if got := storedRevision(t, m.store, session.key().String()); got != "b" {
+		t.Errorf("after the stale write the store keeps %q, want b", got)
+	}
+}
+
+// A rule the judge could not read is refused at the door, in JSON whether or not
+// the request asked for contract 2: a misspelled mode kept would judge every item
+// by accident.
+func TestARuleTheJudgeCannotReadIsRefused(t *testing.T) {
+	m, session, server := filterServer(t)
+	path := "/sessions/" + session.key().String() + "/filter"
+	for _, tc := range []struct {
+		name, body string
+		status     int
+		code       string
+	}{
+		{"an unknown mode", `{"revision": "a", "mode": "some"}`, http.StatusUnprocessableEntity, "invalid"},
+		{"no revision", `{"mode": "all"}`, http.StatusUnprocessableEntity, "invalid"},
+		{"a revision past 128 bytes", `{"revision": "` + strings.Repeat("r", 129) + `", "mode": "all"}`, http.StatusUnprocessableEntity, "invalid"},
+		{"an empty chat", `{"revision": "a", "mode": "none", "watch": [""]}`, http.StatusUnprocessableEntity, "invalid"},
+		{"a negative min_members", `{"revision": "a", "mode": "all", "watch_only": {"min_members": -1}}`, http.StatusUnprocessableEntity, "invalid"},
+		{"no JSON", `mode=all`, http.StatusBadRequest, "bad_request"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resp, data := contractCall(t, server, http.MethodPut, path, "", tc.body)
+			var refusal struct{ Code string }
+			if err := json.Unmarshal(data, &refusal); err != nil || resp.StatusCode != tc.status || refusal.Code != tc.code {
+				t.Errorf("%d %s, want %d %s in JSON", resp.StatusCode, data, tc.status, tc.code)
+			}
+		})
+	}
+	if got := storedRevision(t, m.store, session.key().String()); got != "" {
+		t.Errorf("a refused rule was kept as %q", got)
+	}
+	resp, data := contractCall(t, server, http.MethodPut, "/sessions/5491100000000@nobody/filter", "", `{"revision": "a", "mode": "all"}`)
+	var refusal struct{ Code string }
+	if _ = json.Unmarshal(data, &refusal); resp.StatusCode != http.StatusNotFound || refusal.Code != "unknown_session" {
+		t.Errorf("a session the bridge does not hold: %d %s", resp.StatusCode, data)
+	}
+}
+
+// The first rule rides the pairing, so the session is judged from its first event,
+// the pairing's history included: it is kept as the pairing completes, before the
+// connected word its consumer would otherwise write it on. A rule the judge could
+// not read refuses the pairing.
+func TestThePairingsRuleIsTheSessionsOnceItPairs(t *testing.T) {
+	m, server := compatServer(t, openStore(t, filepath.Join(t.TempDir(), "bridge.db")), &Config{})
+	number := "5491155550100"
+
+	resp, data := contractCall(t, server, http.MethodPost, "/sessions", "2",
+		`{"owner": "acme", "delivery": "pull", "filter": {"revision": "r1", "mode": "kinda"}}`)
+	if resp.StatusCode != http.StatusUnprocessableEntity {
+		t.Errorf("a pairing with a rule the judge cannot read: %d %s", resp.StatusCode, data)
+	}
+
+	resp, data = contractCall(t, server, http.MethodPost, "/sessions", "2",
+		`{"owner": "acme", "delivery": "pull", "filter": {"revision": "r1", "mode": "none", "watch": ["5491166660200"]}}`)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("pairing: %d %s", resp.StatusCode, data)
+	}
+	key := sessionKey{owner: "acme", address: number}.String()
+	if got := storedRevision(t, m.store, key); got != "" {
+		t.Fatalf("the rule was kept as %q before the pairing completed", got)
+	}
+	pairNow(t, m, data, number)
+	if got := storedRevision(t, m.store, key); got != "r1" {
+		t.Errorf("paired, the session's rule is %q, want r1", got)
+	}
+	session := m.Get(sessionKey{owner: "acme", address: number})
+	if got, err := m.judgeChat(session, types.NewJID("5491177770300", types.DefaultUserServer), types.JID{}, lineTraffic); err != nil || got != refuseMode {
+		t.Errorf("an unwatched person under the pairing's rule: %s %v", got, err)
+	}
+}
+
+// pairsWithRule completes owner's pairing of number on device n, naming rule.
+func pairsWithRule(t *testing.T, m *Manager, owner, number string, n uint16, rule *filterRule) *Session {
+	t.Helper()
+	device := linkedDevice(t, m.store, number, n)
+	paired := &Session{
+		Client:         newClient(device, waLog.Noop),
+		OrganizationID: owner,
+		Delivery:       deliveryPull,
+		receiver:       m.stream,
+		firstRule:      rule,
+	}
+	m.handleEvent(paired, &events.PairSuccess{ID: *device.ID})
+	return paired
+}
+
+// Pairing a number again keeps the session's rule unless the pairing names one;
+// another owner's pairing of the number is a session with a rule of its own; a
+// logout forgets the rule; and a rule left under a key does not judge a first
+// pairing that named none.
+func TestARuleOutlivesAPairingAgainAndNotALogout(t *testing.T) {
+	ctx := context.Background()
+	m, held := pullHarness(t)
+	number := held.Address
+	acme := sessionKey{owner: "acme", address: number}.String()
+
+	heldSession(t, m, "acme", number, 1)
+	if err := m.store.SaveFilter(ctx, acme, ruleOf(t, `{"revision": "r1", "mode": "none"}`), nil); err != nil {
+		t.Fatalf("SaveFilter: %v", err)
+	}
+
+	pairsWithRule(t, m, "acme", number, 2, nil)
+	if got := storedRevision(t, m.store, acme); got != "r1" {
+		t.Errorf("paired again naming no rule: %q, want r1 kept", got)
+	}
+	again := pairsWithRule(t, m, "acme", number, 3, ruleOf(t, `{"revision": "r2", "mode": "all"}`))
+	if got := storedRevision(t, m.store, acme); got != "r2" {
+		t.Errorf("paired again naming r2: %q", got)
+	}
+
+	other := pairsWithRule(t, m, "other", number, 4, nil)
+	if got := storedRevision(t, m.store, other.key().String()); got != "" {
+		t.Errorf("another owner's session of the number has rule %q, want none", got)
+	}
+	if got := storedRevision(t, m.store, acme); got != "r2" {
+		t.Errorf("another owner's pairing touched acme's rule: %q", got)
+	}
+
+	m.handleEvent(again, &events.LoggedOut{Reason: events.ConnectFailureLoggedOut})
+	if got := storedRevision(t, m.store, acme); got != "" {
+		t.Errorf("logged out, acme's rule is still %q", got)
+	}
+
+	if err := m.store.SaveFilter(ctx, acme, ruleOf(t, `{"revision": "left", "mode": "none"}`), nil); err != nil {
+		t.Fatalf("SaveFilter: %v", err)
+	}
+	pairsWithRule(t, m, "acme", number, 5, nil)
+	if got := storedRevision(t, m.store, acme); got != "" {
+		t.Errorf("a first pairing naming no rule is judged by the rule %q left under its key", got)
+	}
+}
+
+// Intake reads the rule into the cache while its consumer may be writing it. A read
+// that went to the store before a write landed, and comes back after, must not
+// leave the older rule cached: the session would be judged by it until the bridge
+// restarted. Played in that order, step by step.
+func TestARuleReadWhileItIsWrittenIsNotLeftStale(t *testing.T) {
+	ctx := context.Background()
+	st := openStore(t, filepath.Join(t.TempDir(), "bridge.db"))
+	key := "5491155550100@acme"
+	if err := st.SaveFilter(ctx, key, ruleOf(t, `{"revision": "old", "mode": "none"}`), nil); err != nil {
+		t.Fatalf("SaveFilter: %v", err)
+	}
+	cold := &Store{DB: st.DB} // as after a restart
+
+	read, err := cold.loadFilter(ctx, key) // the read reaches the store first
+	if err != nil || read.Revision != "old" {
+		t.Fatalf("loadFilter: %+v %v", read, err)
+	}
+	if err := cold.SaveFilter(ctx, key, ruleOf(t, `{"revision": "new", "mode": "all"}`), nil); err != nil {
+		t.Fatalf("SaveFilter: %v", err)
+	}
+	if got := cold.filters.settle(key, read); got.Revision != "new" {
+		t.Errorf("the read came back after the write, and the cache judges by %q", got.Revision)
+	}
+	if got := storedRevision(t, cold, key); got != "new" {
+		t.Errorf("stored %q, want new", got)
+	}
+
+	// and concurrently, for the race detector
+	var wg sync.WaitGroup
+	for i := range 8 {
+		rule := ruleOf(t, `{"revision": "r`+string(rune('0'+i))+`", "mode": "all"}`)
+		wg.Go(func() {
+			if err := cold.SaveFilter(ctx, key, rule, nil); err != nil {
+				t.Errorf("SaveFilter: %v", err)
+			}
+		})
+		wg.Go(func() {
+			if _, err := cold.Filter(ctx, key); err != nil {
+				t.Errorf("Filter: %v", err)
+			}
+		})
+	}
+	wg.Wait()
+	storedRevision(t, cold, key)
+}

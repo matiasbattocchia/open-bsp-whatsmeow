@@ -113,6 +113,10 @@ type Session struct {
 	// mapping keeps it too, which is what the stream and the outbox read.
 	windowHours atomic.Int32
 
+	// The rule its pairing named (POST /sessions filter), the session's once it
+	// pairs; nil when the pairing named none (filter.go).
+	firstRule *filterRule
+
 	// Messages that failed to decrypt and may yet come back, and those whose
 	// placeholder was posted (undecryptable.go).
 	decryptMu    sync.Mutex
@@ -676,10 +680,11 @@ func (p *PendingSession) state() *PairingState {
 // unless delivery is pull, which keeps the traffic for its consumer to read.
 // history is what the pairing asks the phone for, which it hears only now.
 // windowHours is the window the session asks, 0 none: the bridge's, or the one
-// of the session the pairing replaces.
+// of the session the pairing replaces. rule is the filter it names, nil for none
+// (pairedRule).
 func (m *Manager) CreateSession(
 	ctx context.Context, owner, phoneNumber, agentID, webhookURL, delivery string,
-	history HistoryAsk, windowHours int,
+	history HistoryAsk, windowHours int, rule *filterRule,
 ) (*PairingState, error) {
 	device := m.store.Container.NewDevice()
 	session := &Session{
@@ -690,6 +695,7 @@ func (m *Manager) CreateSession(
 		Delivery:       delivery,
 		receiver:       m.receiverFor(delivery, webhookURL),
 		history:        history,
+		firstRule:      rule,
 	}
 	session.windowHours.Store(int32(windowHours))
 	session.Client.GetClientPayload = pairingPayload(device, history)
@@ -869,6 +875,7 @@ func (m *Manager) completePairing(session *Session, ownJID types.JID) {
 
 	ctx := context.Background()
 
+	m.pairedRule(ctx, session, old != nil)
 	if old != nil {
 		// the session keeps its window unless the pairing asked another
 		session.windowHours.CompareAndSwap(0, old.windowHours.Load())
@@ -1027,14 +1034,21 @@ func (m *Manager) Logout(ctx context.Context, session *Session) error {
 // gone: the live entry, so a dispatch for the address is answered "unknown" —
 // which it now is — rather than "not connected"; the mapping row, so boot stops
 // looking for a device that no longer exists; and the session's rows in the
-// bridge's tables (Store.ForgetAccount). Its outbox rows are still delivered,
-// and its stream is still read.
+// bridge's tables (Store.ForgetAccount), its rule among them. Its outbox rows are
+// still delivered, and its stream is still read.
 func (m *Manager) forget(ctx context.Context, session *Session) error {
 	m.mu.Lock()
-	if m.sessions[session.key()] == session { // not a pairing that replaced it
+	held := m.sessions[session.key()] == session // not a pairing that replaced it
+	if held {
 		delete(m.sessions, session.key())
 	}
 	m.mu.Unlock()
 
-	return m.store.ForgetAccount(ctx, session.DeviceJID, session.key())
+	err := m.store.ForgetAccount(ctx, session.DeviceJID, session.key())
+	if held { // a pairing that replaced it keeps the rule
+		if ruleErr := m.store.ForgetFilter(ctx, session.key().String()); ruleErr != nil {
+			err = errors.Join(err, fmt.Errorf("forget the rule: %w", ruleErr))
+		}
+	}
+	return err
 }

@@ -53,6 +53,8 @@ func (s *Server) routes() http.Handler {
 	session := http.NewServeMux()
 	session.HandleFunc("POST /sessions/{session}/pull", s.auth(s.handlePull))
 	session.HandleFunc("GET /sessions/{session}/media/{id}", s.auth(s.handleMedium))
+	session.HandleFunc("GET /sessions/{session}/filter", s.auth(s.handleFilter))
+	session.HandleFunc("PUT /sessions/{session}/filter", s.auth(s.handleWriteFilter))
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /capabilities", s.auth(s.handleCapabilities))
@@ -1099,6 +1101,10 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		// WINDOW_MAX. Absent or 0, the bridge's window, or the one of the
 		// session this pairing replaces.
 		WindowHours int `json:"window_hours"`
+		// Optional: the session's first rule, judging from its first event
+		// (filter.go). Absent, a first pairing has none and a pairing again
+		// keeps the one its owner's session had.
+		Filter *filterRule `json:"filter"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		apiError(w, r, http.StatusBadRequest, "", err.Error(), nil)
@@ -1107,6 +1113,12 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 	if err := checkWindow(req.WindowHours); err != nil {
 		apiError(w, r, http.StatusUnprocessableEntity, "invalid", err.Error(), nil)
 		return
+	}
+	if req.Filter != nil {
+		if err := req.Filter.compile(); err != nil {
+			apiError(w, r, http.StatusUnprocessableEntity, "invalid", "filter: "+err.Error(), nil)
+			return
+		}
 	}
 	history := HistoryAsk{None: req.NoHistory}
 	if req.HistorySince != "" {
@@ -1157,7 +1169,7 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 	}
 
 	result, err := s.manager.CreateSession(
-		r.Context(), owner, req.PhoneNumber, req.AgentID, req.WebhookURL, req.Delivery, history, req.WindowHours,
+		r.Context(), owner, req.PhoneNumber, req.AgentID, req.WebhookURL, req.Delivery, history, req.WindowHours, req.Filter,
 	)
 	if err != nil {
 		apiError(w, r, http.StatusInternalServerError, "", err.Error(), nil)
@@ -1192,10 +1204,12 @@ type pullRequest struct {
 
 // pullAnswer is what a read answers: the items, oldest first, and the cursor
 // to send as the next read's after — the last item's, or after itself when
-// there was none.
+// there was none. FilterRevision is the session's rule's revision as stored
+// now, null with no rule.
 type pullAnswer struct {
-	Items  []StreamItem `json:"items"`
-	Cursor string       `json:"cursor"`
+	Items          []StreamItem `json:"items"`
+	Cursor         string       `json:"cursor"`
+	FilterRevision *string      `json:"filter_revision"`
 }
 
 // handlePull is a pull session's consumer reading its stream: it acknowledges
@@ -1267,6 +1281,10 @@ func (s *Server) handlePull(w http.ResponseWriter, r *http.Request) {
 	} else {
 		answer.Items = []StreamItem{}
 	}
+	if answer.FilterRevision, err = s.manager.store.FilterRevision(r.Context(), key); err != nil {
+		apiError(w, r, http.StatusInternalServerError, "", err.Error(), nil)
+		return
+	}
 	writeJSON(w, answer)
 }
 
@@ -1305,7 +1323,12 @@ func (s *Server) handleSessionStatus(w http.ResponseWriter, r *http.Request) {
 		apiError(w, r, http.StatusNotFound, "unknown_session", "unknown session", nil)
 		return
 	}
-	writeJSON(w, session.status())
+	status, err := s.manager.statusOf(r.Context(), session)
+	if err != nil {
+		apiError(w, r, http.StatusInternalServerError, "", err.Error(), nil)
+		return
+	}
+	writeJSON(w, status)
 }
 
 // checkWindow refuses a window no session may ask: past WINDOW_MAX, or less than
@@ -1347,7 +1370,12 @@ func (s *Server) handleSessionUpdate(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	writeJSON(w, session.status())
+	status, err := s.manager.statusOf(r.Context(), session)
+	if err != nil {
+		apiError(w, r, http.StatusInternalServerError, "", err.Error(), nil)
+		return
+	}
+	writeJSON(w, status)
 }
 
 // handleSessions answers every session the bridge holds, or the owner's.
@@ -1356,7 +1384,12 @@ func (s *Server) handleSessions(w http.ResponseWriter, r *http.Request) {
 	sessions := s.manager.Sessions(r.URL.Query().Get("owner"))
 	answer := make([]SessionStatus, len(sessions))
 	for i, session := range sessions {
-		answer[i] = session.status()
+		status, err := s.manager.statusOf(r.Context(), session)
+		if err != nil {
+			apiError(w, r, http.StatusInternalServerError, "", err.Error(), nil)
+			return
+		}
+		answer[i] = status
 	}
 	writeJSON(w, map[string]any{"sessions": answer})
 }

@@ -24,6 +24,9 @@ const schemaName = "whatsmeow"
 type Store struct {
 	DB        *sql.DB
 	Container *sqlstore.Container
+
+	// Each session's rule, as bridge_filters keeps it (filter.go).
+	filters filterCache
 }
 
 // isSQLite reports whether the DSN asks for the embedded engine. Explicit
@@ -284,6 +287,10 @@ func finishOpen(ctx context.Context, db *sql.DB, dialect string, log waLog.Logge
 			primary key (account, peer)
 		)`); err != nil {
 		return nil, fmt.Errorf("create bridge_profiles: %w", err)
+	}
+
+	if err := createFilters(ctx, db); err != nil {
+		return nil, fmt.Errorf("create bridge_filters: %w", err)
 	}
 
 	// Existing databases predate these columns; neither engine has a portable

@@ -206,6 +206,53 @@ func TestOpenBSPsV030CallsAnswerAsV030Did(t *testing.T) {
 	}
 }
 
+// A v0.3.0 consumer never writes a rule, and a session with none takes in
+// everything: no item is refused, whatever its chat, and the revision echoed on the
+// pull and on the session is null, which such a consumer ignores.
+func TestWithNoRuleNothingIsRefused(t *testing.T) {
+	m, server := compatServer(t, openStore(t, filepath.Join(t.TempDir(), "bridge.db")), &Config{})
+	number := "5491155550100"
+	_, data := contractCall(t, server, http.MethodPost, "/sessions", "",
+		`{"organization_id": "acme", "delivery": "pull", "no_history": true}`)
+	pairNow(t, m, data, number)
+	session := m.Get(sessionKey{owner: "acme", address: number})
+	if session == nil {
+		t.Fatal("the pairing made no session")
+	}
+	if rule, err := m.store.Filter(context.Background(), session.key().String()); err != nil || rule != nil {
+		t.Fatalf("a pairing naming no rule keeps %+v (%v)", rule, err)
+	}
+
+	large := types.NewJID("120363000000000001", types.GroupServer)
+	session.noteGroup(&types.GroupInfo{JID: large, ParticipantCount: 600})
+	for _, chat := range []types.JID{
+		large,
+		types.NewJID("120363000000000009", types.NewsletterServer),
+		types.NewJID("102030405060708", types.HiddenUserServer),
+		types.NewJID("5491166660200", types.DefaultUserServer),
+	} {
+		for _, line := range []itemLine{lineTraffic, lineMembership} {
+			if got, err := m.judgeChat(session, chat, types.JID{}, line); err != nil || !got.admits() {
+				t.Errorf("with no rule, %s (line %d) is %s (%v)", chat, line, got, err)
+			}
+		}
+	}
+
+	for _, call := range []struct{ method, path, body string }{
+		{http.MethodPost, "/sessions/" + number + "/pull", `{"wait": 0}`},
+		{http.MethodGet, "/sessions/" + number, ""},
+	} {
+		resp, data := contractCall(t, server, call.method, call.path, "", call.body)
+		var answer map[string]any
+		if err := json.Unmarshal(data, &answer); err != nil || resp.StatusCode != http.StatusOK {
+			t.Fatalf("%s %s: %d %s", call.method, call.path, resp.StatusCode, data)
+		}
+		if revision, ok := answer["filter_revision"]; !ok || revision != nil {
+			t.Errorf("%s %s echoes filter_revision %v (present %v), want null", call.method, call.path, revision, ok)
+		}
+	}
+}
+
 // A v0.3.0 store opens with no step of the operator's: each session's rows move
 // under its key, its owner the organization it was paired with, and its consumer
 // reads on from the cursor it holds, the medium of an unread item still there. A
@@ -256,6 +303,9 @@ func TestAV030StoreOpensAndItsConsumerReadsOn(t *testing.T) {
 	}
 	if read, err := st.ProfileRead(ctx, acme.key().String(), "5491199990000"); err != nil || !read {
 		t.Errorf("a profile acme read is to be read again: %v %v", read, err)
+	}
+	if got, err := m.judgeChat(acme, types.NewJID("120363000000000001", types.GroupServer), types.JID{}, lineTraffic); err != nil || got != admitNoRule {
+		t.Errorf("a v0.3.0 session, which has no rule, judges a group %s (%v)", got, err)
 	}
 	var owed string
 	if err := st.DB.QueryRowContext(ctx, `select address from bridge_outbox`).Scan(&owed); err != nil || owed != "5491166660200@openbsp" {
