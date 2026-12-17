@@ -34,6 +34,7 @@ func compatServer(t *testing.T, st *Store, cfg *Config) (*Manager, *httptest.Ser
 	cfg.BridgeToken = "t"
 	m := NewManager(st, NewOpenBSP(cfg), waLog.Noop)
 	t.Cleanup(m.outbox.Close)
+	m.redelivery = 0 // what it leaves unhandled never dials WhatsApp to be delivered again
 	m.dial = func(_ context.Context, pending *PendingSession, _ string) (*PairingState, error) {
 		pending.mu.Lock()
 		pending.qrCode = "2@made-up"

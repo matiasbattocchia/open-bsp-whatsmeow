@@ -5,7 +5,9 @@ import (
 	"compress/zlib"
 	"context"
 	"encoding/json"
+	"fmt"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -215,10 +217,17 @@ func historySyncEvent(t *testing.T, id string, at ...time.Time) *events.Message 
 			Message:          &waE2E.Message{Conversation: proto.String("antes")},
 		}})
 	}
-	blob, err := proto.Marshal(&waHistorySync.HistorySync{
+	return inlineHistory(t, id, &waHistorySync.HistorySync{
 		SyncType:      waHistorySync.HistorySync_RECENT.Enum(),
 		Conversations: []*waHistorySync.Conversation{conversation},
 	})
+}
+
+// inlineHistory is the message the account's own phone sends sync in, carried
+// inline.
+func inlineHistory(t *testing.T, id string, sync *waHistorySync.HistorySync) *events.Message {
+	t.Helper()
+	blob, err := proto.Marshal(sync)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -279,5 +288,116 @@ func TestAHistorySyncIsKeptBeforeItIsAcknowledged(t *testing.T) {
 	ids := streamIDs(t, next.stream, again.key().String())
 	if len(ids) != 1 || !strings.HasSuffix(ids[0], ".H2") {
 		t.Fatalf("the next process posted %v, want H2 alone: H1 predates the pairing's ask", ids)
+	}
+}
+
+// warnHook is a log that hands each warning to warned.
+type warnHook struct {
+	waLog.Logger
+	warned func(string)
+}
+
+func (l warnHook) Warnf(msg string, args ...any) { l.warned(fmt.Sprintf(msg, args...)) }
+
+// After a write fails, the session reconnects once the store takes writes again,
+// so WhatsApp delivers what it holds now rather than at some later connection:
+// never while the store still refuses, and once for the recovery however many
+// writes failed. Catches a message owed until the next reconnect, days away, and
+// a reconnect per failure, which would loop.
+func TestAFailedWriteReconnectsOnceWhenTheStoreTakesWritesAgain(t *testing.T) {
+	m, session, _ := intakeHarness(t)
+	var dials atomic.Int32
+	m.connect = func(*Session) error { dials.Add(1); return nil }
+	m.redelivery = 5 * time.Millisecond
+
+	restore := failInserts(t, m.store, "")
+	for _, id := range []string{"M1", "M2", "M1"} {
+		if m.handleEvent(session, textFrom(id, "hola")) {
+			t.Fatalf("%s was reported handled, the store refusing it", id)
+		}
+	}
+	time.Sleep(20 * m.redelivery)
+	if n := dials.Load(); n != 0 {
+		t.Fatalf("reconnected %d time(s) while the store still refused", n)
+	}
+
+	restore()
+	for deadline := time.Now().Add(5 * time.Second); dials.Load() == 0 && time.Now().Before(deadline); time.Sleep(time.Millisecond) {
+	}
+	time.Sleep(20 * m.redelivery)
+	if n := dials.Load(); n != 1 {
+		t.Fatalf("reconnected %d time(s) for one recovery, want 1", n)
+	}
+	if !m.handleEvent(session, textFrom("M1", "hola")) {
+		t.Fatal("the redelivered message was reported unhandled")
+	}
+	if items := readStream(t, m.stream, session.key().String(), "", 0); len(items) != 1 {
+		t.Errorf("the store's probe left %d item(s), want the message alone", len(items))
+	}
+}
+
+// A receipt is acknowledged to WhatsApp before the handler runs, so a write
+// that fails is tried again in the process: once the store takes it, it is
+// written; when it never does, a gap of cause intake names its chat and how many
+// lines were lost. Catches a receipt lost in silence.
+func TestAReceiptNotWrittenIsTriedAgainThenSaidWithAGap(t *testing.T) {
+	m, session, _ := intakeHarness(t)
+	m.ackedRetry = []time.Duration{time.Millisecond, time.Millisecond}
+	key := session.key().String()
+	receipt := &events.Receipt{MessageSource: types.MessageSource{Chat: anaJID, Sender: anaJID},
+		MessageIDs: []types.MessageID{"M1", "M2"}, Timestamp: roomAt, Type: types.ReceiptTypeRead}
+
+	restore := failInserts(t, m.store, "")
+	m.log = warnHook{Logger: waLog.Noop, warned: func(string) { restore(); restore = func() {} }}
+	if !m.handleEvent(session, receipt) {
+		t.Fatal("a receipt was reported unhandled: nothing would bring it back")
+	}
+	items := readStream(t, m.stream, key, "", 0)
+	var batch WebhookBatch
+	if len(items) != 1 || json.Unmarshal(items[0].Body, &batch) != nil || len(batch.Statuses) != 2 {
+		t.Fatalf("a receipt the store took on its second try left %+v", items)
+	}
+
+	m.log = waLog.Noop
+	failInserts(t, m.store, `"statuses"`)
+	if !m.handleEvent(session, receipt) {
+		t.Fatal("a lost receipt was reported unhandled")
+	}
+	items = readStream(t, m.stream, key, items[0].Cursor, 0)
+	if len(items) != 1 {
+		t.Fatalf("a receipt never written left %+v, want its gap", items)
+	}
+	if gap := gapOf(t, items[0]); gap["cause"] != gapIntake || gap["count"] != float64(2) ||
+		!strings.Contains(string(items[0].Body), `"chats":["`+anaJID.User+`"]`) {
+		t.Errorf("the gap says %s", items[0].Body)
+	}
+}
+
+// A history sync let go after its tries says what it held: the chats of the
+// conversations the rule admits, how many of their messages, and when they were
+// sent; a refused conversation is no loss. Catches a gap naming any chat and no
+// count, which sends a consumer re-reading every chat it has.
+func TestAHistorySyncLetGoNamesItsChatsAndCount(t *testing.T) {
+	m, session, _ := intakeHarness(t)
+	m.intakeBackoff = []time.Duration{time.Millisecond}
+	if err := m.store.SaveFilter(context.Background(), session.key().String(),
+		ruleOf(t, `{"revision": "a", "mode": "none", "watch": ["`+anaJID.User+`"]}`), nil); err != nil {
+		t.Fatal(err)
+	}
+	failInserts(t, m.store, "antes")
+
+	if !m.handleEvent(session, inlineHistory(t, "HS1", historyOf(anaJID, bobJID))) {
+		t.Fatal("the history sync was reported unhandled")
+	}
+	awaitImport(t, m.store)
+	items := readStream(t, m.stream, session.key().String(), "", 0)
+	if len(items) != 1 {
+		t.Fatalf("the stream holds %+v, want the gap alone", items)
+	}
+	gap := gapOf(t, items[0])
+	sent := roomAt.Add(-time.Hour).UTC().Format(time.RFC3339)
+	if gap["cause"] != gapIntake || gap["count"] != float64(1) || gap["from"] != sent || gap["to"] != sent ||
+		!strings.Contains(string(items[0].Body), `"chats":["`+anaJID.User+`"]`) {
+		t.Errorf("the gap says %s", items[0].Body)
 	}
 }

@@ -12,6 +12,8 @@ import (
 
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/proto/waE2E"
+	"go.mau.fi/whatsmeow/proto/waHistorySync"
+	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
 	"google.golang.org/protobuf/proto"
 )
@@ -39,6 +41,16 @@ var INTAKE_BACKOFF = []time.Duration{
 	30 * time.Second,
 	time.Minute,
 	5 * time.Minute,
+}
+
+// historyWait is INTAKE_BACKOFF's rung for a kept history sync that failed this
+// many tries, or the manager's own ladder when it has one.
+func (m *Manager) historyWait(failed int) time.Duration {
+	ladder := INTAKE_BACKOFF
+	if len(m.intakeBackoff) > 0 {
+		ladder = m.intakeBackoff
+	}
+	return ladder[min(failed, len(ladder)-1)]
 }
 
 // INTAKE_TRIES_KEPT is how long a message's failed tries are remembered: past it
@@ -101,15 +113,29 @@ func (m *Manager) loadIntakeTries(ctx context.Context) error {
 
 // handleEvent is whatsmeow's handler. It answers whether the event is handled,
 // which for a message is whether WhatsApp hears that it was received: only once
-// what the message says is written, or once it is let go with a gap.
+// what the message says is written, or once it is let go with a gap. An event
+// left unhandled is owed again by WhatsApp on the session's next connection,
+// which comes once the store takes writes again (owesRedelivery).
 func (m *Manager) handleEvent(session *Session, evt any) bool {
+	handled := m.handled(session, evt)
+	if !handled {
+		m.owesRedelivery(session)
+	}
+	return handled
+}
+
+func (m *Manager) handled(session *Session, evt any) bool {
 	err := m.handleSafely(session, evt)
 	message, ok := evt.(*events.Message)
 	if !ok {
-		if err != nil {
-			m.log.Errorf("Handle %T for %s failed: %v", evt, session.key(), err)
+		if err == nil {
+			return true
 		}
-		return err == nil
+		if lost, acked := ackedBefore(session, evt); acked {
+			return m.retryAcked(session, evt, err, lost)
+		}
+		m.log.Errorf("Handle %T for %s failed: %v", evt, session.key(), err)
+		return false
 	}
 
 	key, id := session.key().String(), message.Info.ID
@@ -152,7 +178,7 @@ func (m *Manager) handleEvent(session *Session, evt any) bool {
 		at = time.Now()
 	}
 	lost := loss{from: at, to: at, count: 1}
-	if chat := m.chatOf(session, message); chat != "" {
+	if chat := conversationOf(session, message.Info.MessageSource); chat != "" {
 		lost.chat(chat)
 	} else {
 		lost.anyChat = true
@@ -169,6 +195,153 @@ func (m *Manager) handleEvent(session *Session, evt any) bool {
 	return true
 }
 
+// ACKED_RETRY is the wait before each try again of an event WhatsApp was told
+// of before the handler ran: a receipt, a group's notification (its change, the
+// account joining it, its picture). Nothing brings one back once the handler
+// gives up, so it is tried again here, briefly, on the event loop.
+var ACKED_RETRY = []time.Duration{100 * time.Millisecond, 500 * time.Millisecond, 2 * time.Second}
+
+// ackedBefore answers whether whatsmeow acknowledges evt to WhatsApp before the
+// handler runs (it acknowledges a receipt and a notification on arrival, unless
+// SynchronousAck), and what its loss would be: when it happened, how many lines,
+// in which chat.
+func ackedBefore(session *Session, evt any) (lost loss, acked bool) {
+	var (
+		at    time.Time
+		count = 1
+		chat  string
+	)
+	switch v := evt.(type) {
+	case *events.Receipt:
+		at, count = v.Timestamp, len(v.MessageIDs)
+		chat = conversationOf(session, v.MessageSource)
+	case *events.GroupInfo:
+		at, chat = v.Timestamp, v.JID.ToNonAD().String()
+	case *events.JoinedGroup:
+		at, chat = v.GroupCreated, v.JID.ToNonAD().String()
+	case *events.Picture:
+		if v.JID.Server != types.GroupServer {
+			return lost, false // a person's: a profile read again, no line of any chat
+		}
+		at, chat = v.Timestamp, v.JID.ToNonAD().String()
+	default:
+		return lost, false
+	}
+	at = changedAt(at)
+	lost = loss{from: at, to: at, count: count}
+	if chat == "" {
+		lost.anyChat = true
+	}
+	lost.chat(chat)
+	return lost, true
+}
+
+// conversationOf is the chat a receipt or a message names, "" when even that
+// does not read.
+func conversationOf(session *Session, source types.MessageSource) (chat string) {
+	defer func() {
+		if recover() != nil {
+			chat = ""
+		}
+	}()
+	return conversationAddressFor(session, source)
+}
+
+// retryAcked tries again an event WhatsApp was already told of, whose first try
+// failed with err, and when none takes says so with a gap of cause "intake"
+// naming its chat: it is lost, but never in silence. It answers true either way,
+// since nothing would come back for it.
+func (m *Manager) retryAcked(session *Session, evt any, err error, lost loss) bool {
+	waits := ACKED_RETRY
+	if m.ackedRetry != nil {
+		waits = m.ackedRetry
+	}
+	for _, wait := range waits {
+		m.log.Warnf("Handle %T for %s failed, again in %s: %v", evt, session.key(), wait, err)
+		time.Sleep(wait)
+		if err = m.handleSafely(session, evt); err == nil {
+			return true
+		}
+	}
+	if gerr := m.writeGap(session, lost.extra(gapIntake)); gerr != nil {
+		m.log.Errorf("%T for %s lost after %d tries, and its gap with it: %v (%v)", evt, session.key(), len(waits)+1, err, gerr)
+		return true
+	}
+	m.log.Errorf("%T for %s lost after %d tries, said with a gap: %v", evt, session.key(), len(waits)+1, err)
+	return true
+}
+
+// REDELIVER_PROBE is how often a session that left an event unhandled tries
+// whether the store takes its writes again (and its rule reads), to reconnect
+// once it does.
+const REDELIVER_PROBE = 30 * time.Second
+
+// owesRedelivery is an event left unhandled: WhatsApp delivers it again, but only
+// on the session's next connection, which may be days away. So once the store
+// takes the session's writes again, the session reconnects, once: one reconnect
+// for each recovery, never one per failure, and none while the store still
+// refuses. A manager with no probe interval (one a test builds by hand) leaves
+// it to the next connection.
+func (m *Manager) owesRedelivery(session *Session) {
+	if m.redelivery <= 0 || !session.redeliver.CompareAndSwap(false, true) {
+		return // one prober a session, and what fails meanwhile rides its reconnect
+	}
+	go m.awaitRecovery(session)
+}
+
+func (m *Manager) awaitRecovery(session *Session) {
+	for {
+		time.Sleep(m.redelivery)
+		if !m.holds(session) {
+			session.redeliver.Store(false)
+			return
+		}
+		if err := m.intakeTakes(session); err != nil {
+			m.log.Warnf("The store still refuses %s's intake: %v", session.key(), err)
+			continue
+		}
+		// a failure from here on is another recovery's
+		session.redeliver.Store(false)
+		m.log.Infof("The store takes %s's intake again: reconnecting once, for WhatsApp to deliver what it holds", session.key())
+		if session.Client != nil {
+			session.Client.Disconnect()
+		}
+		if err := m.connectSession(session); err != nil {
+			m.log.Errorf("Reconnect %s failed: %v", session.key(), err)
+		}
+		return
+	}
+}
+
+// intakeTakes answers whether the session's intake would be written now: its
+// rule reads, and a row goes into the table its items go to, written and taken
+// back in one transaction, so that nothing is left and nobody reads it.
+func (m *Manager) intakeTakes(session *Session) error {
+	ctx := context.Background()
+	key := session.key().String()
+	if _, err := m.store.Filter(ctx, key); err != nil {
+		return err
+	}
+	table := "bridge_outbox"
+	if _, pulls := session.receiver.(*Stream); pulls {
+		table = "bridge_stream"
+	}
+	tx, err := m.store.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var id int64
+	if err := tx.QueryRowContext(ctx, `insert into `+table+` (address, kind, payload, queued_at)
+		values ($1, 'probe', '{}', $2) returning id`, key, time.Now().UnixMilli()).Scan(&id); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `delete from `+table+` where id = $1`, id); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 // handleSafely handles evt, a panic being one more way it failed: whatsmeow
 // recovers a handler's panic as a success, which would acknowledge a message
 // nothing was written of.
@@ -180,16 +353,6 @@ func (m *Manager) handleSafely(session *Session, evt any) (err error) {
 		}
 	}()
 	return m.handle(session, evt)
-}
-
-// chatOf is the chat a message was in, "" when even that does not read.
-func (m *Manager) chatOf(session *Session, message *events.Message) (chat string) {
-	defer func() {
-		if recover() != nil {
-			chat = ""
-		}
-	}()
-	return conversationAddressFor(session, message.Info.MessageSource)
 }
 
 // writeGap writes a gap word where the session's traffic goes, as surely as its
@@ -338,6 +501,8 @@ type pendingHistory struct {
 	tries    int
 	queuedAt time.Time
 	unread   error
+	// what it holds, once fetched
+	data *waHistorySync.HistorySync
 }
 
 func (m *Manager) nextPendingHistory(key string) (*pendingHistory, error) {
@@ -380,7 +545,61 @@ func (m *Manager) importOne(ctx context.Context, session *Session, row *pendingH
 	if history.Data, err = session.Client.DownloadHistorySync(ctx, &row.notif, true); err != nil {
 		return false, err
 	}
+	row.data = history.Data
 	return true, m.handleHistorySync(session, history, row.ask)
+}
+
+// historyLoss is the gap a history sync let go leaves. Fetched, it names what its
+// import would have posted: the chats of the conversations the ask and the rule
+// admit (one the rule could not judge among them), how many of their messages,
+// and when they were sent. Never fetched, what it held is not known: from its
+// oldest message, as its notification says, to when it was kept, in any chat,
+// with no count.
+func (m *Manager) historyLoss(session *Session, row *pendingHistory) map[string]any {
+	if row.data == nil {
+		from := row.queuedAt
+		if oldest := row.notif.GetOldestMsgInChunkTimestampSec(); oldest > 0 {
+			from = time.Unix(int64(oldest), 0)
+		}
+		return map[string]any{
+			"cause": gapIntake,
+			"from":  from.UTC().Format(time.RFC3339),
+			"to":    row.queuedAt.UTC().Format(time.RFC3339),
+		}
+	}
+	var lost loss
+	for _, conversation := range row.data.GetConversations() {
+		chat, err := types.ParseJID(conversation.GetID())
+		if err != nil || chat == types.StatusBroadcastJID {
+			continue
+		}
+		alt := conversationAlt(conversation, chat)
+		if verdict, err := m.judgeChat(session, chat, alt, lineTraffic); err == nil && !verdict.admits() {
+			continue
+		}
+		count := 0
+		for _, msg := range conversation.GetMessages() {
+			at := time.Unix(int64(msg.GetMessage().GetMessageTimestamp()), 0)
+			if !row.ask.posts(at) {
+				continue
+			}
+			lost.span(at, at)
+			count++
+		}
+		if count == 0 {
+			continue
+		}
+		lost.count += count
+		if chatByJID(types.MessageSource{Chat: chat}) {
+			lost.chat(chat.ToNonAD().String())
+		} else {
+			lost.chat(canonicalUser(session, chat.ToNonAD(), alt))
+		}
+	}
+	if lost.from.IsZero() {
+		lost.span(row.queuedAt, row.queuedAt)
+	}
+	return lost.extra(gapIntake)
 }
 
 // importPending fetches and posts the session's kept history syncs until none is
@@ -415,7 +634,7 @@ func (m *Manager) importPending(session *Session) {
 		}
 		if errors.Is(err, errUnjudged) {
 			// nothing is wrong with the sync: it waits for its rule, uncounted
-			wait := INTAKE_BACKOFF[0]
+			wait := m.historyWait(0)
 			m.log.Errorf("History sync for %s held back until its rule reads, again in %s: %v", key, wait, err)
 			time.Sleep(wait)
 			continue
@@ -431,23 +650,13 @@ func (m *Manager) importPending(session *Session) {
 			return
 		}
 		if row.tries < INTAKE_TRIES {
-			wait := INTAKE_BACKOFF[min(row.tries-1, len(INTAKE_BACKOFF)-1)]
+			wait := m.historyWait(row.tries - 1)
 			m.log.Errorf("History sync for %s failed (try %d of %d), again in %s: %v", key, row.tries, INTAKE_TRIES, wait, err)
 			time.Sleep(wait)
 			continue
 		}
 
-		from := row.queuedAt
-		if oldest := row.notif.GetOldestMsgInChunkTimestampSec(); oldest > 0 {
-			from = time.Unix(int64(oldest), 0)
-		}
-		// what it held is not known: any chat, and no count
-		gap := map[string]any{
-			"cause": gapIntake,
-			"from":  from.UTC().Format(time.RFC3339),
-			"to":    row.queuedAt.UTC().Format(time.RFC3339),
-		}
-		if gerr := m.writeGap(session, gap); gerr != nil {
+		if gerr := m.writeGap(session, m.historyLoss(session, row)); gerr != nil {
 			m.log.Errorf("History sync for %s failed %d times, and its gap with it: %v", key, row.tries, gerr)
 			return
 		}

@@ -138,6 +138,10 @@ type Session struct {
 	// refused, until they do.
 	locked atomic.Bool
 
+	// An event was left unhandled, and the session reconnects once the store
+	// takes its writes again (intake.go).
+	redeliver atomic.Bool
+
 	// The people waiting for their profile's first read, or for another since
 	// WhatsApp said it changed (profiles.go).
 	profiles profileQueue
@@ -317,8 +321,14 @@ type Manager struct {
 	// dialPairing: the session's own client.
 	dial func(ctx context.Context, pending *PendingSession, phoneNumber string) (*PairingState, error)
 
-	// The messages not written yet, owed another try (intake.go).
-	tries intakeTries
+	// The messages not written yet, owed another try (intake.go), and how often
+	// a session that left one unhandled tries the store, to reconnect once it
+	// takes writes again; zero, never.
+	tries      intakeTries
+	redelivery time.Duration
+	// The waits before an event WhatsApp was told of is tried again, and before a
+	// kept history sync is, nil ACKED_RETRY and INTAKE_BACKOFF (intake.go).
+	ackedRetry, intakeBackoff []time.Duration
 
 	// How a held session's socket is dialled, nil its own client's Connect, and
 	// how often a locked session's keys are tried, zero KEYS_RETRY (devices.go).
@@ -328,13 +338,14 @@ type Manager struct {
 
 func NewManager(st *Store, openbsp *OpenBSP, log waLog.Logger) *Manager {
 	return &Manager{
-		store:    st,
-		openbsp:  openbsp,
-		outbox:   NewOutbox(st.DB, openbsp, log.Sub("outbox")),
-		stream:   NewStream(st.DB, log.Sub("stream")),
-		log:      log,
-		sessions: make(map[sessionKey]*Session),
-		pending:  make(map[string]*PendingSession),
+		store:      st,
+		openbsp:    openbsp,
+		outbox:     NewOutbox(st.DB, openbsp, log.Sub("outbox")),
+		stream:     NewStream(st.DB, log.Sub("stream")),
+		log:        log,
+		sessions:   make(map[sessionKey]*Session),
+		pending:    make(map[string]*PendingSession),
+		redelivery: REDELIVER_PROBE,
 	}
 }
 
