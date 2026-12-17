@@ -175,7 +175,7 @@ func (s *Server) handleHistoryRequest(w http.ResponseWriter, r *http.Request) {
 	}
 	verdict, err := s.manager.judgeChat(session, chat, types.JID{}, lineTraffic)
 	if err != nil {
-		apiError(w, r, http.StatusInternalServerError, "", "the session's rule cannot be read: "+err.Error(), nil)
+		ruleUnavailable(w, r, err)
 		return
 	}
 	if !verdict.admits() {

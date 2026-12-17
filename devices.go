@@ -373,12 +373,23 @@ func (c *sealingContainer) DeleteDevice(ctx context.Context, device *store.Devic
 	if holdsPlaceholders(device) {
 		return fmt.Errorf("%w: device %s is locked and is kept", errKeysUnavailable, device.ID)
 	}
-	if err := c.keys.inner.DeleteDevice(ctx, device); err != nil {
+	return c.keys.forget(ctx, device)
+}
+
+// forget drops a device whatever its keys: its row, whose Signal rows go with it,
+// then its sealed copy. It is the one delete a locked device gets, for a session
+// its owner paired again (Manager.forgetLocked); everything else deletes through
+// the device's container, which keeps a locked one.
+func (k *keyring) forget(ctx context.Context, device *store.Device) error {
+	if device == nil || device.ID == nil {
+		return nil
+	}
+	if err := k.inner.DeleteDevice(ctx, device); err != nil {
 		return err
 	}
 	jid := device.ID.String()
-	c.keys.current.Delete(jid)
-	_, err := c.keys.db.ExecContext(ctx, `delete from bridge_sealed_keys where jid = $1`, jid)
+	k.current.Delete(jid)
+	_, err := k.db.ExecContext(ctx, `delete from bridge_sealed_keys where jid = $1`, jid)
 	return err
 }
 

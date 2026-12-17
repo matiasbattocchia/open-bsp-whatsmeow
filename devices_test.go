@@ -3,9 +3,13 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -21,6 +25,58 @@ import (
 )
 
 const sealedNumber = "5491155550100"
+
+// TEST_POSTGRES_URL names a Postgres server the store-backed sealing tests run on
+// as well as SQLite, a database of their own made on it for each store and
+// dropped after, e.g. postgres://postgres:postgres@localhost:55432/postgres.
+// Unset, their Postgres runs are skipped.
+const testPostgresEnv = "TEST_POSTGRES_URL"
+
+// eachEngine runs test on each engine a store runs on: SQLite, then Postgres
+// where TEST_POSTGRES_URL names a server. newStore answers a fresh store's
+// location, for openStore, as often as the test asks for one.
+func eachEngine(t *testing.T, test func(t *testing.T, newStore func() string)) {
+	t.Run("sqlite", func(t *testing.T) {
+		test(t, func() string { return filepath.Join(t.TempDir(), "bridge.db") })
+	})
+	t.Run("postgres", func(t *testing.T) {
+		server := os.Getenv(testPostgresEnv)
+		if server == "" {
+			t.Skip(testPostgresEnv + " is unset")
+		}
+		test(t, func() string { return freshDatabase(t, server) })
+	})
+}
+
+// freshDatabase makes a database on the Postgres server at server for one store,
+// dropped once the test ends, and answers its URL.
+func freshDatabase(t *testing.T, server string) string {
+	t.Helper()
+	admin, err := sql.Open("pgx", server)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { admin.Close() })
+	suffix := make([]byte, 6)
+	_, _ = rand.Read(suffix)
+	name := "bridge_test_" + hex.EncodeToString(suffix)
+	if _, err := admin.Exec("create database " + name); err != nil {
+		t.Fatalf("create database on %s: %v", testPostgresEnv, err)
+	}
+	// registered after the admin's close and before any store's, so it runs once
+	// every store on it is closed, and before the admin goes
+	t.Cleanup(func() {
+		if _, err := admin.Exec("drop database if exists " + name + " with (force)"); err != nil {
+			t.Errorf("drop database %s: %v", name, err)
+		}
+	})
+	u, err := url.Parse(server)
+	if err != nil {
+		t.Fatal(err)
+	}
+	u.Path = "/" + name
+	return u.String()
+}
 
 // startedBridge is a bridge on the store at path, sealing with sealer, started as
 // a process starts: what it dials is counted, never sent to WhatsApp.
@@ -141,6 +197,10 @@ func stateAt(t *testing.T, path string) map[string][][]any {
 // save and its delete change nothing. Every row is byte for byte what it was.
 // Its rule and its window, which need no keys, are written all the same.
 func TestASessionWhoseKeysDoNotOpenIsLockedAndKeptIntact(t *testing.T) {
+	eachEngine(t, func(t *testing.T, newStore func() string) { testLockedAndKeptIntact(t, newStore) })
+}
+
+func testLockedAndKeptIntact(t *testing.T, newStore func() string) {
 	for _, tc := range []struct {
 		name string
 		// the sealer the session was paired under, and the one the bridge starts with
@@ -165,7 +225,7 @@ func TestASessionWhoseKeysDoNotOpenIsLockedAndKeptIntact(t *testing.T) {
 			writeKey(t, dir, "a")
 			writeKey(t, dir, "b")
 			kms := newFakeKMS()
-			path := filepath.Join(dir, "bridge.db")
+			path := newStore()
 			pairedSealed(t, path, tc.paired(dir, kms), "org")
 			before := stateAt(t, path)
 
@@ -271,9 +331,13 @@ func TestASessionWhoseKeysDoNotOpenIsLockedAndKeptIntact(t *testing.T) {
 // back, its keys open, and only then is it dialled, holding the keys it was
 // paired with.
 func TestALockedSessionIsDialledOnceItsKeysOpen(t *testing.T) {
+	eachEngine(t, testDialledOnceItsKeysOpen)
+}
+
+func testDialledOnceItsKeysOpen(t *testing.T, newStore func() string) {
 	dir := t.TempDir()
 	keyFile := writeKey(t, dir, "a")
-	path := filepath.Join(dir, "bridge.db")
+	path := newStore()
 	paired := pairedSealed(t, path, &fileSealer{path: keyFile}, "org")
 	if err := os.Rename(keyFile, keyFile+".away"); err != nil {
 		t.Fatal(err)
@@ -301,6 +365,56 @@ func TestALockedSessionIsDialledOnceItsKeysOpen(t *testing.T) {
 	}
 }
 
+// An owner who pairs a locked session's number again replaces it, as any pairing
+// again does. Its device cannot be logged out of WhatsApp without its keys, so it
+// is forgotten here: its row, its Signal rows and its sealed copy go with its
+// mapping, and the store holds the new pairing alone. Catches the row the locked
+// device's container refuses to delete, left with no mapping to name it and
+// skipped at every start from then on.
+func TestAPairingAgainForgetsTheLockedDeviceItReplaces(t *testing.T) {
+	eachEngine(t, testPairingAgainForgetsLocked)
+}
+
+func testPairingAgainForgetsLocked(t *testing.T, newStore func() string) {
+	dir := t.TempDir()
+	path := newStore()
+	pairedSealed(t, path, &fileSealer{path: writeKey(t, dir, "a")}, "org")
+	m, _ := startedBridge(t, path, &fileSealer{path: writeKey(t, dir, "b")}, time.Hour)
+	key := sessionKey{owner: "org", address: sealedNumber}
+	old := m.Get(key)
+	if old == nil || !old.locked.Load() {
+		t.Fatal("the session is not locked")
+	}
+	m.dial = func(_ context.Context, pending *PendingSession, _ string) (*PairingState, error) {
+		pending.mu.Lock()
+		pending.qrCode = "2@made-up"
+		pending.mu.Unlock()
+		return pending.state(), nil
+	}
+	server := httptest.NewServer(NewServer(&Config{BridgeToken: "t"}, m, waLog.Noop).routes())
+	defer server.Close()
+
+	resp, data := contractCall(t, server, http.MethodPost, "/sessions", "2", `{"owner": "org", "delivery": "pull"}`)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("pairing: %d %s", resp.StatusCode, data)
+	}
+	pairNow(t, m, data, sealedNumber)
+	session := m.Get(key)
+	if session == nil || session == old || session.locked.Load() {
+		t.Fatalf("the pairing did not replace the locked session: %+v", session)
+	}
+
+	state := deviceState(t, m)
+	for table, held := range state {
+		if table != "bridge_sessions" && len(held) != 0 {
+			t.Errorf("the replaced locked device left %d row(s) in %s", len(held), table)
+		}
+	}
+	if mappings := state["bridge_sessions"]; len(mappings) != 1 || mappings[0][0] != session.DeviceJID {
+		t.Errorf("the mappings are %v, want the new pairing's alone", mappings)
+	}
+}
+
 // Pairing under a sealer: whatsmeow's save is the only time the keys are
 // written. The sealed copy goes first, then a row of placeholders, so the keys
 // never reach whatsmeow_device; and the device in hand gets its stores, which
@@ -308,9 +422,13 @@ func TestALockedSessionIsDialledOnceItsKeysOpen(t *testing.T) {
 // main device's identity) runs on none. A restart opens the keys it was paired
 // with.
 func TestAPairingSealsItsKeysAndStartsAgainWithThem(t *testing.T) {
+	eachEngine(t, testPairingSealsItsKeys)
+}
+
+func testPairingSealsItsKeys(t *testing.T, newStore func() string) {
 	dir := t.TempDir()
 	sealer := &fileSealer{path: writeKey(t, dir, "a")}
-	path := filepath.Join(dir, "bridge.db")
+	path := newStore()
 	paired := pairedSealed(t, path, sealer, "org") // stores a Signal identity and session after Save
 
 	m, dials := startedBridge(t, path, sealer, time.Hour)
@@ -347,9 +465,13 @@ func TestAPairingSealsItsKeysAndStartsAgainWithThem(t *testing.T) {
 // sealed copy leaves no row, and the device in hand keeps its keys, so a save
 // that goes through after writes them.
 func TestAFailedSaveLeavesNoRowWithoutItsKeys(t *testing.T) {
+	eachEngine(t, testFailedSave)
+}
+
+func testFailedSave(t *testing.T, newStore func() string) {
 	ctx := context.Background()
 	dir := t.TempDir()
-	st := openStore(t, filepath.Join(dir, "bridge.db"))
+	st := openStore(t, newStore())
 	m := &Manager{store: st}
 	count := func(table string) int {
 		var n int
@@ -406,10 +528,14 @@ func TestAFailedSaveLeavesNoRowWithoutItsKeys(t *testing.T) {
 // removed; under a key that does not open them it refuses and changes nothing.
 // What is left starts as v0.3.0's store did.
 func TestSealingOnStartThenUnsealGivesTheKeysBack(t *testing.T) {
+	eachEngine(t, testSealingOnStartThenUnseal)
+}
+
+func testSealingOnStartThenUnseal(t *testing.T, newStore func() string) {
 	ctx := context.Background()
 	dir := t.TempDir()
 	sealer := &fileSealer{path: writeKey(t, dir, "a")}
-	path := filepath.Join(dir, "bridge.db")
+	path := newStore()
 	clear := clearStore(t, path)
 
 	m, dials := startedBridge(t, path, sealer, time.Hour)
@@ -468,7 +594,11 @@ func clearStore(t *testing.T, path string) map[string][][]any {
 // dials every session, its device saved and deleted by sqlstore itself, and a
 // pairing's device writes its keys in the clear, as whatsmeow does alone.
 func TestWithNoSealerAStoreIsV030s(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "bridge.db")
+	eachEngine(t, testNoSealer)
+}
+
+func testNoSealer(t *testing.T, newStore func() string) {
+	path := newStore()
 	clear := clearStore(t, path)
 
 	m, dials := startedBridge(t, path, nil, time.Hour)

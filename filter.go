@@ -348,7 +348,7 @@ func (s *Server) watchedFirst(w http.ResponseWriter, r *http.Request, session *S
 	for _, chat := range []types.JID{written, filed} {
 		verdict, err := s.manager.judgeChat(session, chat, types.JID{}, lineTraffic)
 		if err != nil {
-			apiError(w, r, http.StatusInternalServerError, "", "the session's rule cannot be read: "+err.Error(), nil)
+			ruleUnavailable(w, r, err)
 			return false
 		}
 		if verdict.admits() {
@@ -358,6 +358,15 @@ func (s *Server) watchedFirst(w http.ResponseWriter, r *http.Request, session *S
 	apiError(w, r, http.StatusConflict, "outside_filter",
 		fmt.Sprintf("%s is outside session %s's filter: watch it first", chatKey(written.String()), session.key()), nil)
 	return false
+}
+
+// ruleUnavailable answers a call the session's rule must judge first while the
+// judge cannot read it: 503 filter_unavailable, and nothing is done, as intake
+// waits for the rule rather than judge without it. It clears once the rule
+// reads, so a consumer tries again; a 500 would say the bridge failed.
+func ruleUnavailable(w http.ResponseWriter, r *http.Request, err error) {
+	apiError(w, r, http.StatusServiceUnavailable, "filter_unavailable",
+		"the session's rule cannot be read: "+err.Error(), nil)
 }
 
 // judgeChat judges an item of a session's chat by the session's rule, as intake

@@ -740,3 +740,51 @@ func TestASendIntoARefusedChatIs409AndNothingGoesOut(t *testing.T) {
 		t.Errorf("%d message(s) went out, want 2", len(ids))
 	}
 }
+
+// A send or a history request while the session's rule is kept and does not read
+// is 503 filter_unavailable, and nothing goes out: it clears once the rule reads,
+// so the consumer tries again, as contract 1's dispatcher does any 503. Catches
+// the 500 it was, which says the bridge failed and names no code; and a refusal
+// kept under its key, which would refuse the send again once the rule reads.
+func TestASendWhileTheRuleDoesNotReadIs503AndNothingGoesOut(t *testing.T) {
+	var (
+		mu  sync.Mutex
+		ids []types.MessageID
+	)
+	wire := &fakeWire{}
+	wire.send = sentBy(&ids, &mu)
+	m, session, server, _ := readServer(t, wire)
+	session.Client = newClient(linkedDevice(t, m.store, session.Address, 1), waLog.Noop)
+	key := session.key().String()
+	if _, err := m.store.DB.Exec(`insert into bridge_filters (session, revision, rule, updated_at) values ($1, 'r1', 'not a rule', 0)`, key); err != nil {
+		t.Fatal(err)
+	}
+	path := "/sessions/" + key + "/dispatch"
+
+	resp, data := dispatchCall(t, server, path, "2", "k-1", textTo("hola"))
+	if code, _ := refusalOf(t, data); resp.StatusCode != http.StatusServiceUnavailable || code != "filter_unavailable" ||
+		!strings.Contains(string(data), `"sent":false`) {
+		t.Errorf("a send: %d %s, want 503 filter_unavailable", resp.StatusCode, data)
+	}
+	contract1 := strings.Replace(textTo("hola"), `"record": {`, `"record": {"organization_address": "`+session.Address+`", `, 1)
+	if resp, data := dispatchCall(t, server, "/dispatch", "", "", contract1); resp.StatusCode != http.StatusServiceUnavailable {
+		t.Errorf("a contract 1 send: %d %q, want 503, which OpenBSP retries", resp.StatusCode, data)
+	}
+	resp, data = contractCall(t, server, http.MethodPost, "/sessions/"+key+"/chats/120363000000000001@g.us/history", "", `{"count": 10}`)
+	if code, _ := refusalOf(t, data); resp.StatusCode != http.StatusServiceUnavailable || code != "filter_unavailable" {
+		t.Errorf("a history request: %d %s, want 503 filter_unavailable", resp.StatusCode, data)
+	}
+	if len(ids) != 0 {
+		t.Fatalf("%d message(s) went out with the rule unread", len(ids))
+	}
+
+	if err := m.store.SaveFilter(context.Background(), key, ruleOf(t, `{"revision": "r2", "mode": "all"}`), nil); err != nil {
+		t.Fatal(err)
+	}
+	if resp, data := dispatchCall(t, server, path, "2", "k-1", textTo("hola")); resp.StatusCode != http.StatusOK {
+		t.Errorf("the same send once the rule reads: %d %s", resp.StatusCode, data)
+	}
+	if len(ids) != 1 {
+		t.Errorf("%d message(s) went out, want 1", len(ids))
+	}
+}

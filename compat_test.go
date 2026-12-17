@@ -62,7 +62,11 @@ func pairNow(t *testing.T, m *Manager, answer []byte, number string) {
 
 func openStore(t *testing.T, path string) *Store {
 	t.Helper()
-	st, err := OpenStore(context.Background(), "file:"+path, waLog.Noop)
+	dsn := "file:" + path
+	if strings.HasPrefix(path, "postgres://") || strings.HasPrefix(path, "postgresql://") {
+		dsn = path // a database of TEST_POSTGRES_URL's (eachEngine)
+	}
+	st, err := OpenStore(context.Background(), dsn, waLog.Noop)
 	if err != nil {
 		t.Fatalf("OpenStore: %v", err)
 	}
