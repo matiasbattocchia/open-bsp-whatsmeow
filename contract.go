@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/http"
 	"strconv"
 	"strings"
@@ -30,6 +31,8 @@ var contractsServed = []string{"1", "2"}
 type contractState struct {
 	asked int
 	route bool
+	// The request is a dispatch: its refusals say it sent nothing.
+	sends bool
 }
 
 type contractKey struct{}
@@ -94,7 +97,24 @@ func withContract(next http.Handler) http.Handler {
 // answered. An empty code is the one the status stands for (statusCode). extra
 // adds its fields to the JSON; plain text has no room for them.
 func apiError(w http.ResponseWriter, r *http.Request, status int, code, message string, extra map[string]any) {
+	if contractOf(r).sends && sentNothing(status) {
+		extra = maps.Clone(extra)
+		if extra == nil {
+			extra = map[string]any{}
+		}
+		extra["sent"] = false
+	}
 	writeAPIError(w, speaks2(r), status, code, message, extra)
+}
+
+// sentNothing is a dispatch's refusal that says nothing went out (API.md,
+// Dispatch's errors).
+func sentNothing(status int) bool {
+	switch status {
+	case http.StatusConflict, http.StatusUnprocessableEntity, http.StatusTooManyRequests, http.StatusServiceUnavailable:
+		return true
+	}
+	return false
 }
 
 func writeAPIError(w http.ResponseWriter, asJSON bool, status int, code, message string, extra map[string]any) {
@@ -175,7 +195,7 @@ func (s *Server) capabilities() map[string]any {
 			"joined_at": false, "invited_by": false, "paged": false},
 		"people":   map[string]any{"kinds": []string{"phone", "lid"}, "about": true, "picture_visibility": false},
 		"media":    map[string]any{"fetch": "eager", "until": "ack", "max_bytes": STREAM_MEDIA_MAX},
-		"dispatch": map[string]any{"sends": true, "idempotency": false},
+		"dispatch": map[string]any{"sends": true, "idempotency": true},
 		"revokes":  map[string]any{"chatless": false},
 		"sessions": map[string]any{"import": false, "release": false},
 		"words": []string{"connected", "disconnected", "logged_out", "temporary_ban", "replaced",

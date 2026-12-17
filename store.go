@@ -293,6 +293,11 @@ func finishOpen(ctx context.Context, db *sql.DB, dialect string, log waLog.Logge
 		return nil, fmt.Errorf("create bridge_filters: %w", err)
 	}
 
+	// The dispatches' idempotency keys and their answers (dispatches.go).
+	if err := createDispatchesTable(ctx, db); err != nil {
+		return nil, err
+	}
+
 	// Existing databases predate these columns; neither engine has a portable
 	// IF NOT EXISTS for one, so the duplicate-column error is the no-op path.
 	for _, column := range []string{

@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"go.mau.fi/whatsmeow"
+	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
 	waLog "go.mau.fi/whatsmeow/util/log"
@@ -277,6 +278,18 @@ func TestARateLimitOnContract1IsStillAPlainText503(t *testing.T) {
 	if resp.StatusCode != http.StatusServiceUnavailable || resp.Header.Get("Content-Type") != "text/plain; charset=utf-8" ||
 		!strings.HasPrefix(string(data), "rate limited on people, retry in 10s") {
 		t.Errorf("a read WhatsApp floods: %d %q %q", resp.StatusCode, resp.Header.Get("Content-Type"), data)
+	}
+
+	// a send WhatsApp floods, by organization_address
+	wire.send = func(types.JID, *waE2E.Message, whatsmeow.SendRequestExtra) (whatsmeow.SendResponse, error) {
+		return whatsmeow.SendResponse{}, whatsmeow.ErrIQRateOverLimit
+	}
+	resp, data = contractCall(t, server, http.MethodPost, "/dispatch", "", `{"type": "message", "record": {
+		"organization_address": "`+session.Address+`", "conversation_address": "120363000000000001@g.us",
+		"content": {"type": "text", "text": "hola"}}}`)
+	if resp.StatusCode != http.StatusServiceUnavailable || resp.Header.Get("Content-Type") != "text/plain; charset=utf-8" ||
+		!strings.HasPrefix(string(data), "rate limited on send, retry in 10s") || resp.Header.Get("Retry-After") != "10" {
+		t.Errorf("a send WhatsApp floods: %d %q %q", resp.StatusCode, resp.Header.Get("Content-Type"), data)
 	}
 }
 

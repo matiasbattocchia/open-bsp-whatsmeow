@@ -37,6 +37,10 @@ type Server struct {
 	cfg     *Config
 	manager *Manager
 	log     waLog.Logger
+
+	// The idempotency keys of the dispatches this process is sending
+	// (dispatches.go).
+	keys dispatchKeys
 }
 
 func NewServer(cfg *Config, manager *Manager, log waLog.Logger) *Server {
@@ -56,6 +60,7 @@ func (s *Server) routes() http.Handler {
 	session.HandleFunc("GET /sessions/{session}/filter", s.auth(s.handleFilter))
 	session.HandleFunc("PUT /sessions/{session}/filter", s.auth(s.handleWriteFilter))
 	s.readRoutes(session)
+	session.HandleFunc("POST /sessions/{session}/dispatch", s.auth(s.handleSessionDispatch))
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /capabilities", s.auth(s.handleCapabilities))
@@ -266,7 +271,26 @@ func (w *answerWriter) Write(b []byte) (int, error) {
 	return w.ResponseWriter.Write(b)
 }
 
+// handleDispatch is contract 1's POST /dispatch, which finds the session by the
+// record's organization_address.
 func (s *Server) handleDispatch(rw http.ResponseWriter, r *http.Request) {
+	s.serveDispatch(rw, r, func(w http.ResponseWriter, req dispatchRequest) *Session {
+		session, ok := s.session(w, r, req.Record.OrganizationAddress)
+		if !ok {
+			return nil
+		}
+		if session == nil {
+			// Unknown session is permanent from this bridge's point of view.
+			apiError(w, r, http.StatusNotFound, "unknown_session", "unknown session "+req.Record.OrganizationAddress, nil)
+		}
+		return session
+	})
+}
+
+// serveDispatch reads a dispatch, finds its session (find writes the refusal of
+// one it does not), and sends it, once per idempotency key (dispatches.go).
+func (s *Server) serveDispatch(rw http.ResponseWriter, r *http.Request, find func(http.ResponseWriter, dispatchRequest) *Session) {
+	contractOf(r).sends = true
 	var req dispatchRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		apiError(rw, r, http.StatusBadRequest, "", err.Error(), nil)
@@ -287,16 +311,17 @@ func (s *Server) handleDispatch(rw http.ResponseWriter, r *http.Request) {
 			req.Record.ConversationAddress, w.status, strings.TrimSpace(w.body.String()))
 	}()
 
-	session, ok := s.session(w, r, req.Record.OrganizationAddress)
-	if !ok {
-		return
-	}
+	session := find(w, req)
 	if session == nil {
-		// Unknown session is permanent from this bridge's point of view.
-		apiError(w, r, http.StatusNotFound, "unknown_session", "unknown session "+req.Record.OrganizationAddress, nil)
 		return
 	}
+	s.dispatchOnce(w, r, session, req)
+}
 
+// send sends a dispatch for the session and answers it. messageID is the
+// message's id on WhatsApp, derived from the dispatch's idempotency key; empty,
+// WhatsApp's client makes one up.
+func (s *Server) send(w http.ResponseWriter, r *http.Request, session *Session, req dispatchRequest, messageID types.MessageID) {
 	if req.MediaURL != "" {
 		resolved, err := resolveMediaURL(session.receiver.Base(), req.MediaURL)
 		if err != nil {
@@ -305,7 +330,8 @@ func (s *Server) handleDispatch(rw http.ResponseWriter, r *http.Request) {
 		}
 		req.MediaURL = resolved
 	}
-	if !session.Client.IsConnected() {
+	wire := s.manager.wireOf(session)
+	if !wire.IsConnected() {
 		apiError(w, r, http.StatusServiceUnavailable, "not_connected", "session not connected", nil)
 		return
 	}
@@ -315,13 +341,17 @@ func (s *Server) handleDispatch(rw http.ResponseWriter, r *http.Request) {
 		apiError(w, r, http.StatusUnprocessableEntity, "", err.Error(), nil)
 		return
 	}
+	// every call to WhatsApp within the account's limits (limits.go)
+	limited := func(family callFamily, call func() error) error {
+		return s.manager.limited(r.Context(), session, family, 0, call)
+	}
 
 	switch req.Type {
 	case "message":
 		written := chat
-		named, known, err := resolveChat(r.Context(), session, chat)
+		named, known, err := resolveChatBy(r.Context(), session, chat, s.manager.askOnWhatsApp(session))
 		if err != nil {
-			sendError(w, r, err)
+			callFailed(w, r, err)
 			return
 		}
 		if !known {
@@ -335,9 +365,13 @@ func (s *Server) handleDispatch(rw http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		resp, err := session.Client.SendMessage(r.Context(), chat, message)
+		var resp whatsmeow.SendResponse
+		err = limited(familySend, func() (err error) {
+			resp, err = wire.SendMessage(r.Context(), chat, message, whatsmeow.SendRequestExtra{ID: messageID})
+			return err
+		})
 		if err != nil {
-			sendError(w, r, err)
+			callFailed(w, r, err)
 			return
 		}
 		if until, err := time.Parse(time.RFC3339, req.EngagedUntil); err == nil {
@@ -359,7 +393,7 @@ func (s *Server) handleDispatch(rw http.ResponseWriter, r *http.Request) {
 	case "status":
 		// A read or typing goes to the user as WhatsApp files them, as the
 		// message did.
-		if named, known, err := resolveChat(r.Context(), session, chat); err == nil && known {
+		if named, known, err := resolveChatBy(r.Context(), session, chat, s.manager.askOnWhatsApp(session)); err == nil && known {
 			chat = named
 		}
 		// Read receipt and/or typing indicator for an incoming message; the
@@ -375,10 +409,11 @@ func (s *Server) handleDispatch(rw http.ResponseWriter, r *http.Request) {
 		}
 
 		if recent("typing") {
-			if err := session.Client.SendChatPresence(
-				r.Context(), chat, types.ChatPresenceComposing, types.ChatPresenceMediaText,
-			); err != nil {
-				sendError(w, r, err)
+			if err := limited(familySend, func() error {
+				return session.Client.SendChatPresence(
+					r.Context(), chat, types.ChatPresenceComposing, types.ChatPresenceMediaText)
+			}); err != nil {
+				callFailed(w, r, err)
 				return
 			}
 		}
@@ -395,10 +430,10 @@ func (s *Server) handleDispatch(rw http.ResponseWriter, r *http.Request) {
 				sender = addressJID(senderSegment)
 			}
 
-			if err := session.Client.MarkRead(
-				r.Context(), []types.MessageID{id}, time.Now(), chat, sender,
-			); err != nil {
-				sendError(w, r, err)
+			if err := limited(familySend, func() error {
+				return session.Client.MarkRead(r.Context(), []types.MessageID{id}, time.Now(), chat, sender)
+			}); err != nil {
+				callFailed(w, r, err)
 				return
 			}
 		}
@@ -417,8 +452,10 @@ func (s *Server) handleDispatch(rw http.ResponseWriter, r *http.Request) {
 			return
 		}
 		patch := appstate.BuildContact(chat.ToNonAD(), name, !req.Contact.Remove)
-		if err := session.Client.SendAppState(r.Context(), patch); err != nil {
-			sendError(w, r, err)
+		if err := limited(familySend, func() error {
+			return session.Client.SendAppState(r.Context(), patch)
+		}); err != nil {
+			callFailed(w, r, err)
 			return
 		}
 		writeJSON(w, map[string]any{"status": "sent", "name": name})

@@ -46,8 +46,8 @@ func (s *Server) readSession(w http.ResponseWriter, r *http.Request, linked bool
 	return session
 }
 
-// readFailed answers a read WhatsApp did not answer: its rate, or its refusal.
-func readFailed(w http.ResponseWriter, r *http.Request, err error) {
+// callFailed answers a call WhatsApp did not answer: its rate, or its refusal.
+func callFailed(w http.ResponseWriter, r *http.Request, err error) {
 	if !limitedAnswer(w, r, err) {
 		sendError(w, r, err)
 	}
@@ -221,7 +221,7 @@ func (s *Server) handlePerson(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
-		readFailed(w, r, err)
+		callFailed(w, r, err)
 		return
 	}
 	writeJSON(w, answer)
@@ -250,7 +250,7 @@ func (s *Server) handlePersonPicture(w http.ResponseWriter, r *http.Request) {
 	}
 	_, jid, known, err := s.manager.resolvePeer(r.Context(), session, peer, s.manager.askOnWhatsApp(session))
 	if err != nil {
-		readFailed(w, r, err)
+		callFailed(w, r, err)
 		return
 	}
 	if !known {
@@ -269,7 +269,7 @@ func (s *Server) handlePersonPicture(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
-		readFailed(w, r, err)
+		callFailed(w, r, err)
 		return
 	}
 	data, mimeType, err := downloadPicture(r.Context(), info.URL)
@@ -326,7 +326,7 @@ func (s *Server) handleMembers(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
-		readFailed(w, r, err)
+		callFailed(w, r, err)
 		return
 	}
 	session.noteGroup(info, ownUsers(session)...)
