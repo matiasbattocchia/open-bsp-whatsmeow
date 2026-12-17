@@ -42,8 +42,8 @@ const (
 // of either side resumes where the consumer said it was. Lifecycle words share
 // the batches' order, so `logged_out` comes after the last batch before it.
 //
-// What is never read is owed for DELIVERY_WINDOW, as a push session's undelivered
-// batch is, and then dropped and logged.
+// What is never read is owed for the session's window, as a push session's
+// undelivered batch is, and then dropped, with a gap in its place that says so.
 //
 // The rows live in the session store beside the outbox, under the session's key,
 // `<address>@<owner>` (sessionKey): each owner of a number reads a stream of its
@@ -86,7 +86,7 @@ const (
 	STREAM_LIMIT_MAX = 100
 )
 
-// STREAM_SWEEP is how often items past DELIVERY_WINDOW are looked for.
+// STREAM_SWEEP is how often items past their session's window are looked for.
 const STREAM_SWEEP = time.Minute
 
 // STREAM_MEDIA_MAX is the largest medium the stream keeps. Its bytes sit in the
@@ -168,7 +168,13 @@ func (s *Stream) insert(session, kind string, payload []byte) error {
 		return err
 	}
 	defer tx.Rollback()
+	if err := insertItem(tx, session, kind, payload); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
 
+func insertItem(tx *sql.Tx, session, kind string, payload []byte) error {
 	var id int64
 	if err := tx.QueryRow(`
 		insert into bridge_stream (address, kind, payload, queued_at)
@@ -186,7 +192,7 @@ func (s *Stream) insert(session, kind string, payload []byte) error {
 			return err
 		}
 	}
-	return tx.Commit()
+	return nil
 }
 
 // UploadMedia keeps a medium's bytes in the stream until the item naming it is
@@ -398,45 +404,50 @@ func (s *Stream) Medium(ctx context.Context, session, id string) (*StreamMedium,
 	return &medium, nil
 }
 
-// sweep drops every item owed past DELIVERY_WINDOW, saying for whom, and every
-// medium no item holds any more: one whose item went, or one no item came to
-// name within the window.
+// sweep drops every item owed past its session's window, and says so in that
+// session's stream with a gap; then every medium no item holds any more: one
+// whose item went, or one no item came to name within the window.
 func (s *Stream) sweep() {
-	cutoff := time.Now().Add(-DELIVERY_WINDOW).UnixMilli()
-
-	rows, err := s.db.Query(`
-		select address, count(*), min(queued_at) from bridge_stream
-		where queued_at < $1 group by address`, cutoff)
+	ctx := context.Background()
+	rows, err := s.db.QueryContext(ctx, `
+		select address from bridge_stream union select address from bridge_stream_media`)
 	if err != nil {
 		s.log.Errorf("Look for stream items past their window failed: %v", err)
 		return
 	}
+	var sessions []string
 	for rows.Next() {
-		var (
-			session string
-			count   int
-			since   int64
-		)
-		if err := rows.Scan(&session, &count, &since); err != nil {
+		var session string
+		if err := rows.Scan(&session); err != nil {
 			rows.Close()
 			s.log.Errorf("Look for stream items past their window failed: %v", err)
 			return
 		}
-		s.log.Errorf("%d item(s) for %s went unread since %s, dropping them",
-			count, session, time.UnixMilli(since).UTC().Format(time.RFC3339))
+		sessions = append(sessions, session)
 	}
 	rows.Close()
 
-	if _, err := s.db.Exec(`delete from bridge_stream where queued_at < $1`, cutoff); err != nil {
-		s.log.Errorf("Drop stream items past their window failed: %v", err)
-		return
+	for _, session := range sessions {
+		terms, err := termsOf(ctx, s.db, session)
+		if err != nil {
+			s.log.Errorf("Read the window of %s failed: %v", session, err)
+			continue
+		}
+		cutoff := time.Now().Add(-terms.window).UnixMilli()
+		if err := s.expire(ctx, session, terms, cutoff); err != nil {
+			s.log.Errorf("Drop stream items of %s past their window failed: %v", session, err)
+		}
+		if _, err := s.db.ExecContext(ctx, `
+			delete from bridge_stream_media where address = $1 and item is null and stored_at < $2`,
+			session, cutoff); err != nil {
+			s.log.Errorf("Drop stream media of %s no item named failed: %v", session, err)
+		}
 	}
-	dropped, err := s.db.Exec(`
+
+	dropped, err := s.db.ExecContext(ctx, `
 		delete from bridge_stream_media
-		where (item is null and stored_at < $1)
-		   or (item is not null and not exists (
-		         select 1 from bridge_stream where bridge_stream.id = bridge_stream_media.item))`,
-		cutoff)
+		where item is not null and not exists (
+		      select 1 from bridge_stream where bridge_stream.id = bridge_stream_media.item)`)
 	if err != nil {
 		s.log.Errorf("Drop stream media no item holds failed: %v", err)
 		return
@@ -444,4 +455,75 @@ func (s *Stream) sweep() {
 	if n, _ := dropped.RowsAffected(); n > 0 {
 		s.log.Warnf("Dropped %d stream medium(s) no item holds", n)
 	}
+}
+
+// expire drops session's items queued before cutoff and appends the gap that
+// says so, in one transaction: a drop is never silent, and a gap never names
+// items that are still there. It holds the session's write, so the gap takes
+// its place after every item written before it.
+func (s *Stream) expire(ctx context.Context, session string, terms owedTerms, cutoff int64) error {
+	lane := s.lane(session)
+	lane.write.Lock()
+	defer lane.write.Unlock()
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	// Every row is read before anything is written: a connection that streams
+	// a result takes no other statement until it is done.
+	rows, err := tx.QueryContext(ctx, `
+		select id, kind, payload, queued_at from bridge_stream
+		where address = $1 and queued_at < $2 order by id`, session, cutoff)
+	if err != nil {
+		return err
+	}
+	var (
+		lost loss
+		last int64
+	)
+	for rows.Next() {
+		var (
+			kind, payload string
+			queuedAt      int64
+		)
+		if err := rows.Scan(&last, &kind, &payload, &queuedAt); err != nil {
+			rows.Close()
+			return err
+		}
+		lost.add(kind, []byte(payload), time.UnixMilli(queuedAt))
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if last == 0 {
+		return nil
+	}
+
+	if _, err := tx.ExecContext(ctx, `
+		delete from bridge_stream where address = $1 and queued_at < $2 and id <= $3`,
+		session, cutoff, last); err != nil {
+		return err
+	}
+	if lost.reported(terms.mapped) {
+		gap, err := json.Marshal(keyWord(session, terms.agentID, "gap", lost.extra(gapWindow)))
+		if err != nil {
+			return err
+		}
+		if err := insertItem(tx, session, itemEvent, gap); err != nil {
+			return err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	if lost.fresh > 0 {
+		s.log.Errorf("%d item(s) for %s went unread since %s, dropped them",
+			lost.fresh, session, lost.from.UTC().Format(time.RFC3339))
+	}
+	s.wake(lane)
+	return nil
 }

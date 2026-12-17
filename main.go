@@ -8,6 +8,7 @@ package main
 import (
 	"context"
 	"os"
+	"time"
 
 	"go.mau.fi/whatsmeow/store"
 	waLog "go.mau.fi/whatsmeow/util/log"
@@ -47,6 +48,8 @@ func main() {
 		})
 	}
 	askHistory(cfg.HistoryDays)
+	DELIVERY_WINDOW = time.Duration(cfg.WindowHours) * time.Hour
+	WINDOW_MAX = time.Duration(cfg.WindowMaxHours) * time.Hour
 
 	ctx := context.Background()
 

@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -187,8 +188,8 @@ func TestAMediumGoesWithTheItemNamingIt(t *testing.T) {
 	_ = m.outbox.Deliver(session, batchOf("late"))
 	DELIVERY_WINDOW = -time.Second
 	m.stream.sweep()
-	if left := readStream(t, m.stream, session.key().String(), "", 0); len(left) != 0 {
-		t.Errorf("an item past its window stayed: %+v", left)
+	if left := wordsOf(t, m.stream, session.key().String()); !reflect.DeepEqual(left, []string{"gap/org/window"}) {
+		t.Errorf("past its window the stream holds %v, want only the gap in the item's place", left)
 	}
 	if medium, _ := m.stream.Medium(ctx, session.key().String(), strings.TrimPrefix(stray, "media/")); medium != nil {
 		t.Error("a medium no item named stayed past its window")

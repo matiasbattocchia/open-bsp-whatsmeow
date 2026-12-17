@@ -163,21 +163,20 @@ func sendError(w http.ResponseWriter, r *http.Request, err error) {
 // holds. A key is declared once what it promises is served, and a missing key
 // means unsupported, so the declaration grows with the bridge.
 func (s *Server) capabilities() map[string]any {
-	window := int(DELIVERY_WINDOW.Hours())
 	return map[string]any{
 		"contract": contractServed,
 		"platform": "whatsapp",
 		"bridge":   "open-bsp-whatsmeow/" + bridgeVersion,
 		"delivery": []string{deliveryPush, deliveryPull},
 		"pairing":  map[string]any{"methods": []string{"qr", "phone"}, "steps": []string{}},
-		"window":   map[string]any{"default_hours": window, "max_hours": window},
+		"window":   map[string]any{"default_hours": int(DELIVERY_WINDOW.Hours()), "max_hours": int(WINDOW_MAX.Hours())},
 		"history":  map[string]any{"at_pairing": true, "read": nil},
 		"media":    map[string]any{"fetch": "eager", "until": "ack", "max_bytes": STREAM_MEDIA_MAX},
 		"dispatch": map[string]any{"sends": true, "idempotency": false},
 		"revokes":  map[string]any{"chatless": false},
 		"sessions": map[string]any{"import": false, "release": false},
 		"words": []string{"connected", "disconnected", "logged_out", "temporary_ban", "replaced",
-			"client_outdated", "profile"},
+			"client_outdated", "profile", "gap"},
 	}
 }
 

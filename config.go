@@ -38,7 +38,21 @@ type Config struct {
 	// The request rides the pairing, so a number already paired keeps what
 	// it got.
 	HistoryDays uint32
+	// The delivery window of a session that asks none (WINDOW_HOURS), and the
+	// longest one a session may ask (WINDOW_MAX_HOURS), in hours.
+	WindowHours    int
+	WindowMaxHours int
 }
+
+// DEFAULT_WINDOW_HOURS is the window a session has when neither it nor
+// WINDOW_HOURS names one: the 12 hours v0.3.0 gave every session.
+// DEFAULT_WINDOW_MAX_HOURS is the most a session may ask when WINDOW_MAX_HOURS
+// says nothing: a week, which a pull session pays for in disk with its unread
+// media.
+const (
+	DEFAULT_WINDOW_HOURS     = 12
+	DEFAULT_WINDOW_MAX_HOURS = 168
+)
 
 // DEFAULT_HISTORY_DAYS is the history a pairing asks for when HISTORY_DAYS
 // says nothing.
@@ -65,6 +79,11 @@ func ConfigFromEnv() (*Config, error) {
 		return nil, err
 	}
 	cfg.HistoryDays = days
+	if cfg.WindowHours, cfg.WindowMaxHours, err = windowHours(
+		os.Getenv("WINDOW_HOURS"), os.Getenv("WINDOW_MAX_HOURS"),
+	); err != nil {
+		return nil, err
+	}
 	if cfg.ListenAddr == "" {
 		// PaaS convention (Zeabur/Heroku/...): the platform announces the
 		// port it routes traffic to via PORT.
@@ -91,4 +110,32 @@ func historyDays(raw string) (uint32, error) {
 		return 0, fmt.Errorf("HISTORY_DAYS must be a whole number of days, 1 or more (got %q)", raw)
 	}
 	return uint32(days), nil
+}
+
+// windowHours reads WINDOW_HOURS and WINDOW_MAX_HOURS: whole numbers of hours,
+// at least one, the default no longer than the most a session may ask, each its
+// DEFAULT_ when unset.
+func windowHours(rawDefault, rawMax string) (int, int, error) {
+	read := func(name, raw string, fallback int) (int, error) {
+		if raw == "" {
+			return fallback, nil
+		}
+		hours, err := strconv.Atoi(raw)
+		if err != nil || hours < 1 {
+			return 0, fmt.Errorf("%s must be a whole number of hours, 1 or more (got %q)", name, raw)
+		}
+		return hours, nil
+	}
+	def, err := read("WINDOW_HOURS", rawDefault, DEFAULT_WINDOW_HOURS)
+	if err != nil {
+		return 0, 0, err
+	}
+	most, err := read("WINDOW_MAX_HOURS", rawMax, max(DEFAULT_WINDOW_MAX_HOURS, def))
+	if err != nil {
+		return 0, 0, err
+	}
+	if def > most {
+		return 0, 0, fmt.Errorf("WINDOW_HOURS (%d) is longer than WINDOW_MAX_HOURS (%d)", def, most)
+	}
+	return def, most, nil
 }

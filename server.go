@@ -61,6 +61,7 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("GET /sessions", s.auth(s.handleSessions))
 	mux.HandleFunc("GET /sessions/pending/{id}", s.auth(s.handlePendingState))
 	mux.HandleFunc("GET /sessions/{session}", s.auth(s.handleSessionStatus))
+	mux.HandleFunc("PATCH /sessions/{session}", s.auth(s.handleSessionUpdate))
 	mux.HandleFunc("DELETE /sessions/{session}", s.auth(s.handleLogout))
 	mux.Handle("/sessions/{session}/{leaf...}", session)
 	mux.HandleFunc("GET /contacts/{address}", s.auth(s.handleContacts))
@@ -1094,9 +1095,17 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		HistorySince string `json:"history_since"`
 		// Optional: no history at all.
 		NoHistory bool `json:"no_history"`
+		// Optional: how long the session's items are owed, in hours, up to
+		// WINDOW_MAX. Absent or 0, the bridge's window, or the one of the
+		// session this pairing replaces.
+		WindowHours int `json:"window_hours"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		apiError(w, r, http.StatusBadRequest, "", err.Error(), nil)
+		return
+	}
+	if err := checkWindow(req.WindowHours); err != nil {
+		apiError(w, r, http.StatusUnprocessableEntity, "invalid", err.Error(), nil)
 		return
 	}
 	history := HistoryAsk{None: req.NoHistory}
@@ -1148,7 +1157,7 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 	}
 
 	result, err := s.manager.CreateSession(
-		r.Context(), owner, req.PhoneNumber, req.AgentID, req.WebhookURL, req.Delivery, history,
+		r.Context(), owner, req.PhoneNumber, req.AgentID, req.WebhookURL, req.Delivery, history, req.WindowHours,
 	)
 	if err != nil {
 		apiError(w, r, http.StatusInternalServerError, "", err.Error(), nil)
@@ -1295,6 +1304,48 @@ func (s *Server) handleSessionStatus(w http.ResponseWriter, r *http.Request) {
 	if session == nil {
 		apiError(w, r, http.StatusNotFound, "unknown_session", "unknown session", nil)
 		return
+	}
+	writeJSON(w, session.status())
+}
+
+// checkWindow refuses a window no session may ask: past WINDOW_MAX, or less than
+// none. 0 asks none.
+func checkWindow(hours int) error {
+	most := int(WINDOW_MAX.Hours())
+	if hours < 0 || hours > most {
+		return fmt.Errorf("window_hours must be from 1 to %d, or 0 for the bridge's %d", most, int(DELIVERY_WINDOW.Hours()))
+	}
+	return nil
+}
+
+// handleSessionUpdate changes what a session asks of the bridge: its window,
+// from now on, the items it already owes included. It answers the session.
+func (s *Server) handleSessionUpdate(w http.ResponseWriter, r *http.Request) {
+	contract2Route(r)
+	var req struct {
+		WindowHours *int `json:"window_hours"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		apiError(w, r, http.StatusBadRequest, "", err.Error(), nil)
+		return
+	}
+	session, ok := s.session(w, r, r.PathValue("session"))
+	if !ok {
+		return
+	}
+	if session == nil {
+		apiError(w, r, http.StatusNotFound, "unknown_session", "unknown session", nil)
+		return
+	}
+	if req.WindowHours != nil {
+		if err := checkWindow(*req.WindowHours); err != nil {
+			apiError(w, r, http.StatusUnprocessableEntity, "invalid", err.Error(), nil)
+			return
+		}
+		if err := s.manager.SetWindow(r.Context(), session, *req.WindowHours); err != nil {
+			apiError(w, r, http.StatusInternalServerError, "", err.Error(), nil)
+			return
+		}
 	}
 	writeJSON(w, session.status())
 }

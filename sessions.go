@@ -105,6 +105,10 @@ type Session struct {
 	// history handler posts.
 	history HistoryAsk
 
+	// The session's delivery window in hours, 0 the bridge's (window). Its
+	// mapping keeps it too, which is what the stream and the outbox read.
+	windowHours atomic.Int32
+
 	// Messages that failed to decrypt and may yet come back, and those whose
 	// placeholder was posted (undecryptable.go).
 	decryptMu    sync.Mutex
@@ -156,6 +160,12 @@ func parseSessionKey(raw string) (sessionKey, bool) {
 
 func (s *Session) key() sessionKey {
 	return sessionKey{owner: s.OrganizationID, address: s.Address}
+}
+
+// window is how long the session's items are owed: what it asked, else the
+// bridge's.
+func (s *Session) window() time.Duration {
+	return windowHoursOr(int(s.windowHours.Load()))
 }
 
 // word is a lifecycle word about the session, naming it the way both contracts
@@ -510,6 +520,7 @@ func (m *Manager) register(device *store.Device, mapping *SessionMapping) *Sessi
 		Delivery:       mapping.Delivery,
 		receiver:       m.receiverFor(mapping.Delivery, mapping.WebhookURL),
 	}
+	session.windowHours.Store(int32(mapping.WindowHours))
 	client.AddEventHandler(func(evt any) { m.handleEvent(session, evt) })
 
 	m.mu.Lock()
@@ -662,9 +673,11 @@ func (p *PendingSession) state() *PairingState {
 // bridge-wide OPENBSP_URL, and the caller has checked that one of the two exists
 // unless delivery is pull, which keeps the traffic for its consumer to read.
 // history is what the pairing asks the phone for, which it hears only now.
+// windowHours is the window the session asks, 0 none: the bridge's, or the one
+// of the session the pairing replaces.
 func (m *Manager) CreateSession(
 	ctx context.Context, owner, phoneNumber, agentID, webhookURL, delivery string,
-	history HistoryAsk,
+	history HistoryAsk, windowHours int,
 ) (*PairingState, error) {
 	device := m.store.Container.NewDevice()
 	session := &Session{
@@ -676,6 +689,7 @@ func (m *Manager) CreateSession(
 		receiver:       m.receiverFor(delivery, webhookURL),
 		history:        history,
 	}
+	session.windowHours.Store(int32(windowHours))
 	session.Client.GetClientPayload = pairingPayload(device, history)
 
 	pending := &PendingSession{
@@ -854,6 +868,8 @@ func (m *Manager) completePairing(session *Session, ownJID types.JID) {
 	ctx := context.Background()
 
 	if old != nil {
+		// the session keeps its window unless the pairing asked another
+		session.windowHours.CompareAndSwap(0, old.windowHours.Load())
 		m.replace(ctx, old, session)
 	}
 
@@ -864,6 +880,7 @@ func (m *Manager) completePairing(session *Session, ownJID types.JID) {
 		AgentID:        session.AgentID,
 		WebhookURL:     session.WebhookURL,
 		Delivery:       session.Delivery,
+		WindowHours:    int(session.windowHours.Load()),
 	}); err != nil {
 		m.log.Errorf("Save mapping for %s failed: %v", ownJID, err)
 	}
@@ -933,9 +950,9 @@ func (m *Manager) postLinkState(session *Session, state string) {
 }
 
 // SessionStatus is GET /sessions/{session}: contract 2's shape, which keeps
-// contract 1's address, connected and logged_in. WindowHours is the window
-// every session has until a session may ask its own; FilterRevision is null
-// while no rule is stored.
+// contract 1's address, connected and logged_in. WindowHours is the session's
+// window, the bridge's when it asked none; FilterRevision is null while no rule
+// is stored.
 type SessionStatus struct {
 	Session        string         `json:"session"`
 	Owner          string         `json:"owner"`
@@ -975,9 +992,20 @@ func (s *Session) status() SessionStatus {
 		State:        state,
 		Connected:    connected,
 		LoggedIn:     loggedIn,
-		WindowHours:  int(DELIVERY_WINDOW.Hours()),
+		WindowHours:  int(s.window().Hours()),
 		Capabilities: map[string]any{},
 	}
+}
+
+// SetWindow gives the session the window it asks from now on, hours 0 the
+// bridge's: its mapping first, which the stream and the outbox read, then the
+// session.
+func (m *Manager) SetWindow(ctx context.Context, session *Session, hours int) error {
+	if err := m.store.SaveWindow(ctx, session.DeviceJID, hours); err != nil {
+		return err
+	}
+	session.windowHours.Store(int32(hours))
+	return nil
 }
 
 // Logout unpairs the session's device and removes it from the session store.

@@ -283,3 +283,47 @@ func TestAV030StoreOpensAndItsConsumerReadsOn(t *testing.T) {
 		t.Errorf("reopened, acme's stream holds %d items, want its 2 unread (%v)", keyed, err)
 	}
 }
+
+// S3: a pairing that asks no window, from a consumer of contract 1, keeps the 12
+// hours v0.3.0 gave every session: an item 11 hours old is still read, one 13
+// hours old is gone as before. What it adds rides along unasked: a gap word in
+// the dropped item's place, which a contract 1 reader passes over.
+func TestAV030SessionKeepsTheTwelveHourWindow(t *testing.T) {
+	m, server := compatServer(t, openStore(t, filepath.Join(t.TempDir(), "bridge.db")), &Config{})
+	number := "5491155550100"
+	_, data := contractCall(t, server, http.MethodPost, "/sessions", "",
+		`{"organization_id": "acme", "delivery": "pull", "no_history": true}`)
+	pairNow(t, m, data, number)
+	session := m.Get(sessionKey{owner: "acme", address: number})
+	key := session.key().String()
+	if _, err := m.store.DB.Exec(`delete from bridge_stream where address = $1`, key); err != nil {
+		t.Fatal(err) // the pairing's connected word, read before
+	}
+
+	_ = m.outbox.Deliver(session, chatBatch("old", "5491166660200"))
+	backdate(t, m.store, "bridge_stream", key, 13*time.Hour)
+	_ = m.outbox.Deliver(session, chatBatch("recent", "5491166660200"))
+	if _, err := m.store.DB.Exec(`update bridge_stream set queued_at = $1 where address = $2 and queued_at > $3`,
+		time.Now().Add(-11*time.Hour).UnixMilli(), key, time.Now().Add(-time.Hour).UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	m.stream.sweep()
+
+	resp, data := contractCall(t, server, http.MethodPost, "/sessions/"+number+"/pull", "", `{"wait": 0}`)
+	var answer pullAnswer
+	if _ = json.Unmarshal(data, &answer); resp.StatusCode != http.StatusOK || len(answer.Items) != 2 {
+		t.Fatalf("the read: %d %s", resp.StatusCode, data)
+	}
+	var kept WebhookBatch
+	if _ = json.Unmarshal(answer.Items[0].Body, &kept); len(kept.Messages) != 1 || kept.Messages[0].ExternalID != "recent" {
+		t.Errorf("the item 11 hours old: %s", answer.Items[0].Body)
+	}
+	if gap := gapOf(t, answer.Items[1]); gap["count"] != float64(1) {
+		t.Errorf("the gap: %v", gap)
+	}
+	_, data = contractCall(t, server, http.MethodGet, "/sessions/"+number, "", "")
+	var status map[string]any
+	if _ = json.Unmarshal(data, &status); status["window_hours"] != float64(12) || status["address"] != number {
+		t.Errorf("the session by number: %s", data)
+	}
+}

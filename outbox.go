@@ -49,17 +49,24 @@ var DELIVERY_BACKOFF = []time.Duration{
 	1 * time.Minute,
 }
 
-// DELIVERY_WINDOW is how long a row is owed: an outage longer than this costs the
-// messages it held, the same 12 hours the dispatch cron gives an outbound row.
-// FAULT_WINDOW is how long a row the receiver keeps answering 500 for is owed. A 500
-// is the webhook throwing: a database blip clears in minutes, a batch it cannot read
-// never does.
+// DELIVERY_WINDOW is how long a row is owed when its session asks no window of its
+// own: an outage longer than this costs the messages it held, the same 12 hours
+// the dispatch cron gives an outbound row; WINDOW_HOURS sets it. WINDOW_MAX is the
+// longest window a session may ask (WINDOW_MAX_HOURS). FAULT_WINDOW is how long a
+// row the receiver keeps answering 500 for is owed. A 500 is the webhook throwing:
+// a database blip clears in minutes, a batch it cannot read never does.
 var (
-	DELIVERY_WINDOW = 12 * time.Hour
+	DELIVERY_WINDOW = DEFAULT_WINDOW_HOURS * time.Hour
+	WINDOW_MAX      = DEFAULT_WINDOW_MAX_HOURS * time.Hour
 	FAULT_WINDOW    = 5 * time.Minute
 )
 
-const webhookPath = "/whatsapp-web-webhook"
+// Where a row is posted, by what it is: a batch to the webhook, a word (a gap)
+// where every session event goes.
+const (
+	webhookPath       = "/whatsapp-web-webhook"
+	sessionEventsPath = "/whatsapp-web-management/sessions/events"
+)
 
 func NewOutbox(db *sql.DB, openbsp *OpenBSP, log waLog.Logger) *Outbox {
 	return &Outbox{
@@ -149,8 +156,17 @@ func (o *Outbox) wake(session string) {
 type outboxRow struct {
 	id         int64
 	webhookURL string
+	kind       string
 	payload    []byte
 	queuedAt   time.Time
+}
+
+// path is where the row is posted under its receiver.
+func (r *outboxRow) path() string {
+	if r.kind == itemEvent {
+		return sessionEventsPath
+	}
+	return webhookPath
 }
 
 // retry is what a lane knows of a row it could not post yet. It lives in the lane:
@@ -213,9 +229,9 @@ func (o *Outbox) due(session string, retries map[int64]*retry) (*outboxRow, time
 		queuedAt int64
 	)
 	err = o.db.QueryRow(`
-		select webhook_url, payload, queued_at from bridge_outbox where id = $1`,
+		select webhook_url, kind, payload, queued_at from bridge_outbox where id = $1`,
 		pick,
-	).Scan(&row.webhookURL, &payload, &queuedAt)
+	).Scan(&row.webhookURL, &row.kind, &payload, &queuedAt)
 	if err == sql.ErrNoRows {
 		return o.due(session, retries)
 	}
@@ -225,6 +241,75 @@ func (o *Outbox) due(session string, retries map[int64]*retry) (*outboxRow, time
 	row.payload = []byte(payload)
 	row.queuedAt = time.UnixMilli(queuedAt)
 	return &row, 0, nil
+}
+
+// expire drops session's rows queued before cutoff and queues, in the same
+// transaction, the gap each receiver they were owed to is owed in their place: a
+// drop is never silent, and the gap is posted, retried, and given its own window,
+// as the rows were. A session paired again to another receiver owes each its own.
+func (o *Outbox) expire(session string, terms owedTerms, cutoff time.Time) error {
+	ctx := context.Background()
+	tx, err := o.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	rows, err := tx.QueryContext(ctx, `
+		select id, webhook_url, kind, payload, queued_at from bridge_outbox
+		where address = $1 and queued_at < $2 order by id`, session, cutoff.UnixMilli())
+	if err != nil {
+		return err
+	}
+	var (
+		receivers []string
+		lost      = map[string]*loss{}
+		last      int64
+	)
+	for rows.Next() {
+		var (
+			url, kind, payload string
+			queuedAt           int64
+		)
+		if err := rows.Scan(&last, &url, &kind, &payload, &queuedAt); err != nil {
+			rows.Close()
+			return err
+		}
+		if lost[url] == nil {
+			lost[url] = &loss{}
+			receivers = append(receivers, url)
+		}
+		lost[url].add(kind, []byte(payload), time.UnixMilli(queuedAt))
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if last == 0 {
+		return nil
+	}
+
+	if _, err := tx.ExecContext(ctx, `
+		delete from bridge_outbox where address = $1 and queued_at < $2 and id <= $3`,
+		session, cutoff.UnixMilli(), last); err != nil {
+		return err
+	}
+	for _, url := range receivers {
+		if !lost[url].reported(terms.mapped) {
+			continue
+		}
+		gap, err := json.Marshal(keyWord(session, terms.agentID, "gap", lost[url].extra(gapWindow)))
+		if err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `
+			insert into bridge_outbox (address, webhook_url, kind, payload, queued_at)
+			values ($1, $2, $3, $4, $5)`,
+			session, url, itemEvent, string(gap), time.Now().UnixMilli()); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 func (o *Outbox) remove(id int64) error {
@@ -257,7 +342,7 @@ func (o *Outbox) drain(session string, lane <-chan struct{}) {
 			r = &retry{}
 		}
 
-		err = o.openbsp.at(row.webhookURL).postJSON(webhookPath, row.payload)
+		err = o.openbsp.at(row.webhookURL).postJSON(row.path(), row.payload)
 		settled := true
 		switch deliveryVerdict(err) {
 		case delivered:
@@ -274,12 +359,22 @@ func (o *Outbox) drain(session string, lane <-chan struct{}) {
 					row.id, session, r.faultSince.Format(time.RFC3339), err)
 			}
 		case unreachable:
-			if time.Since(row.queuedAt) < DELIVERY_WINDOW {
+			terms, termsErr := termsOf(context.Background(), o.db, session)
+			if termsErr != nil || time.Since(row.queuedAt) < terms.window {
 				settled = false
-			} else {
-				o.log.Errorf("Batch %d for %s went undelivered since %s, dropping it: %v",
-					row.id, session, row.queuedAt.Format(time.RFC3339), err)
+				break
 			}
+			// Past the session's window: every row of it as old goes now, and
+			// the receiver is owed a gap that says so, as surely as the rows were.
+			if err := o.expire(session, terms, time.Now().Add(-terms.window)); err != nil {
+				o.log.Errorf("Drop batches of %s past their window failed: %v", session, err)
+				settled = false
+				break
+			}
+			o.log.Errorf("Batch %d for %s went undelivered since %s, dropped it and every one as old: %v",
+				row.id, session, row.queuedAt.Format(time.RFC3339), err)
+			delete(retries, row.id)
+			continue
 		}
 
 		if !settled {
