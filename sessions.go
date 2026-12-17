@@ -333,8 +333,12 @@ type Manager struct {
 	// kept history sync is, nil ACKED_RETRY and INTAKE_BACKOFF (intake.go).
 	ackedRetry, intakeBackoff []time.Duration
 
-	// The manager's clock, nil time.Now: when a seen chat was announced (chats.go).
+	// The manager's clock, nil time.Now: when a seen chat was announced (chats.go),
+	// when a history request's ask went unanswered (historyrequest.go).
 	clock func() time.Time
+
+	// The history requests running (historyrequest.go).
+	requests historyRequests
 
 	// How a held session's socket is dialled, nil its own client's Connect, and
 	// how often a locked session's keys are tried, zero KEYS_RETRY (devices.go).
@@ -365,7 +369,8 @@ func randomID() string {
 // session store — what an earlier process still owes goes out before anything new,
 // the offline queue it held mid-drain included. The streams need no resuming: their
 // consumers read them, and a restart only drops what is past its window. The history
-// syncs it kept are imported once each session connects.
+// syncs it kept are imported once each session connects, and the history requests
+// it left running end with no_answer.
 func (m *Manager) Start(ctx context.Context) error {
 	if err := m.outbox.Start(ctx); err != nil {
 		return fmt.Errorf("resume outbox: %w", err)
@@ -412,8 +417,13 @@ func (m *Manager) Start(ctx context.Context) error {
 		}
 	}
 
+	if err := m.endRequestsLeft(ctx); err != nil {
+		m.log.Errorf("End the history requests the last process left: %v", err)
+	}
+
 	go m.watchForResume()
 	go m.writeChatsBehind()
+	go m.sweepRequestsBehind()
 	return nil
 }
 

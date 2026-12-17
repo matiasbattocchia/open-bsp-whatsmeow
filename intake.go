@@ -355,10 +355,15 @@ func (m *Manager) handleSafely(session *Session, evt any) (err error) {
 	return m.handle(session, evt)
 }
 
-// writeGap writes a gap word where the session's traffic goes, as surely as its
-// batches: in its stream, or in the outbox for its receiver.
+// writeGap writes a gap word where the session's traffic goes (writeWord).
 func (m *Manager) writeGap(session *Session, extra map[string]any) error {
-	word := session.word("gap", extra)
+	return m.writeWord(session, session.word("gap", extra))
+}
+
+// writeWord writes a word where the session's traffic goes, as surely as its
+// batches, in its place among them: in its stream, or in the outbox for its
+// receiver.
+func (m *Manager) writeWord(session *Session, word SessionEvent) error {
 	if stream, ok := session.receiver.(*Stream); ok {
 		return stream.PostSessionEvent(word)
 	}

@@ -191,7 +191,7 @@ func (s *Server) capabilities() map[string]any {
 		"pairing":  map[string]any{"methods": []string{"qr", "phone"}, "steps": []string{}},
 		"window":   map[string]any{"default_hours": int(DELIVERY_WINDOW.Hours()), "max_hours": int(WINDOW_MAX.Hours())},
 		"filter":   map[string]any{"watch_only": []string{"broadcast", "min_members"}},
-		"history":  map[string]any{"at_pairing": true, "read": nil},
+		"history":  map[string]any{"at_pairing": true, "read": nil, "request": "before_message"},
 		"members": map[string]any{"roles": []string{"creator", "admin", "member"},
 			"joined_at": false, "invited_by": false, "paged": false},
 		"people":   map[string]any{"kinds": []string{"phone", "lid"}, "about": true, "picture_visibility": false},
@@ -200,7 +200,7 @@ func (s *Server) capabilities() map[string]any {
 		"revokes":  map[string]any{"chatless": false},
 		"sessions": map[string]any{"import": false, "release": false},
 		"words": []string{"connected", "disconnected", "logged_out", "temporary_ban", "replaced",
-			"client_outdated", "profile", "gap"},
+			"client_outdated", "profile", "gap", "history_done"},
 	}
 }
 

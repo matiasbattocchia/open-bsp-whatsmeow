@@ -88,9 +88,13 @@ type WebhookBatch struct {
 	// number off OrganizationAddress and pass over it.
 	Session             string `json:"session,omitempty"`
 	OrganizationAddress string `json:"organization_address"`
-	// True on history-import batches (pairing backfill) — the connector flags
-	// those rows so automation skips them; never set on live traffic.
-	History  bool             `json:"history,omitempty"`
+	// True on history batches (a pairing's backfill, a history request's answer)
+	// — the connector flags those rows so automation skips them; never set on
+	// live traffic.
+	History bool `json:"history,omitempty"`
+	// The history request a history batch answers (historyrequest.go); none on a
+	// pairing's backfill.
+	Request  string           `json:"request,omitempty"`
 	Messages []WebhookMessage `json:"messages,omitempty"`
 	Statuses []WebhookStatus  `json:"statuses,omitempty"`
 	Contacts []WebhookContact `json:"contacts,omitempty"`

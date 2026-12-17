@@ -60,6 +60,7 @@ func (s *Server) routes() http.Handler {
 	session.HandleFunc("GET /sessions/{session}/filter", s.auth(s.handleFilter))
 	session.HandleFunc("PUT /sessions/{session}/filter", s.auth(s.handleWriteFilter))
 	s.readRoutes(session)
+	s.historyRoutes(session)
 	session.HandleFunc("POST /sessions/{session}/dispatch", s.auth(s.handleSessionDispatch))
 
 	mux := http.NewServeMux()

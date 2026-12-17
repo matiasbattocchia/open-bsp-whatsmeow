@@ -85,7 +85,7 @@ arm automation, while a room line informs and wakes nobody.
 |---|---|---|---|
 | Text (`conversation`, `extendedTextMessage`; a press on a bot's button reads as its option) | sends `text` | stored | stored |
 | Image, audio, video, video note (`ptvMessage`, a video), an instant photo or video (`instantImageMessage`, `instantVideoMessage`), document, sticker | sends `file`, bytes through `/media` | stored | stored |
-| A medium whose bytes did not land (failed download or upload; every medium in history) | sends `media_placeholder`, the reason in `status` | stored | stored |
+| A medium whose bytes did not land (failed download or upload, one gone from the CDN; every medium in a pairing's history) | sends `media_placeholder`, the reason in `status` | stored | stored |
 | Reaction (`reactionMessage`, `encReactionMessage`) | sends `reaction`, `re_message_id` its target | stored | stored |
 | Location | sends `location` | stored | stored |
 | Contact cards | sends `contacts` | stored | stored |
@@ -114,7 +114,7 @@ arm automation, while a room line informs and wakes nobody.
 | … a message in a group whose chat is restricted (`sender_drop`), never sent to linked devices | sends `unsupported` `senderDrop` at once | stored | stored |
 | … a failure WhatsApp's apps hide (`DecryptFailHide`) | drops: no content of its own | – | – |
 | A line in any chat but its own, on a number liquen keeps to its chat with itself | sends | as above | ignored, before it is read; its history wholly |
-| History: everything above | as live, but no medium's bytes | | |
+| History: everything above | as live, but no medium's bytes in a pairing's history; a history request's are fetched | | |
 | History: edits, revokes, votes, reactions, added options, sent on their own | drops: no content, the history's copy of their message already holds them | – | – |
 | History: the reactions a message carries (`WebMessageInfo.Reactions`) | sends each as a `reaction` row, as live | stored | stored |
 | History: the votes a poll carries | used: seed the tally a later vote reports | – | – |

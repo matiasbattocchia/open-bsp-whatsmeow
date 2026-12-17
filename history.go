@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/proto/waHistorySync"
 	"go.mau.fi/whatsmeow/proto/waWeb"
 	"go.mau.fi/whatsmeow/types"
@@ -25,12 +26,19 @@ const historyBatchSize = 200
 // is frequently gone from the CDN) — FileParts keep their metadata but no
 // URI, which the UI renders as an unavailable attachment. What is posted is
 // what the pairing asked for (ask, kept with the sync: keepHistorySync): nothing
-// when it asked for none, and no message older than the start it named. It
-// stops at the first batch not written and answers its error: the sync is kept,
-// and imported again.
+// when it asked for none, and no message older than the start it named. An
+// on-demand sync is no pairing's: it answers a history request, and is posted to
+// it (historyrequest.go). It stops at the first batch not written and answers its
+// error: the sync is kept, and imported again.
 func (m *Manager) handleHistorySync(session *Session, evt *events.HistorySync, ask HistoryAsk) error {
 	if session.Address == "" {
 		return nil
+	}
+
+	// the phone's answer to a history request, which the pairing's ask has no say in
+	if evt.Data.GetSyncType() == waHistorySync.HistorySync_ON_DEMAND ||
+		evt.Notification.GetSyncType() == waE2E.HistorySyncType_ON_DEMAND {
+		return m.answerHistory(session, evt.Notification, evt.Data)
 	}
 
 	syncType := evt.Data.GetSyncType().String()
@@ -113,106 +121,20 @@ func (m *Manager) handleHistorySync(session *Session, evt *events.HistorySync, a
 		for _, historyMsg := range conversation.GetMessages() {
 			webMsg := historyMsg.GetMessage()
 			stubs.note(chat, webMsg)
-			parsed, err := session.Client.ParseWebMessage(chat, webMsg)
-			if err != nil || !ask.posts(parsed.Info.Timestamp) {
+			if !ask.posts(time.Unix(int64(webMsg.GetMessageTimestamp()), 0)) {
 				skipped++
 				continue
 			}
-			if isChannel(chat) {
-				// a channel the account runs speaks with its voice
-				parsed.Info.IsFromMe = true
+			rows, room := m.historyLine(session, conversation, chat, webMsg, false)
+			if room != nil {
+				pending.Rooms = append(pending.Rooms, *room)
+				continue
 			}
-
-			parsed.Message, _ = unwrap(parsed.Message)
-
-			// Changes to other messages are already in the history's copy of them:
-			// edits and revokes in their content, votes and reactions on the message
-			// they land on (seedVotes, historyReactions), an added option in its poll.
-			if parsed.Message.GetProtocolMessage() != nil ||
-				parsed.Message.GetSecretEncryptedMessage() != nil ||
-				parsed.Message.GetReactionMessage() != nil ||
-				parsed.Message.GetEncReactionMessage() != nil ||
-				parsed.Message.GetPollUpdateMessage() != nil ||
-				parsed.Message.GetPollAddOptionMessage() != nil {
+			if len(rows) == 0 {
 				skipped++
 				continue
 			}
-
-			if pin := parsed.Message.GetPinInChatMessage(); pin != nil {
-				if room, ok := pinChange(session, parsed, pin); ok {
-					pending.Rooms = append(pending.Rooms, room)
-				}
-				continue
-			}
-
-			if saysNothing(parsed.Message) != "" {
-				skipped++
-				continue
-			}
-
-			content, mediaErr := m.buildContent(session, parsed, false)
-			if content == nil {
-				content = unsupportedPart(kindOf(parsed.Message))
-			}
-
-			senderSegment := authorSegment(session, parsed.Info)
-
-			if content.ReMessageID == "" {
-				if stanza, participant := quotedRef(parsed.Message); stanza != "" {
-					content.ReMessageID = externalID(
-						session.Address, chatSegment(session, parsed.Info.MessageSource),
-						keySender(session, parsed.Info.MessageSource, senderSegment, false, participant), stanza,
-					)
-				}
-			}
-			content.Forwarded = isForwarded(parsed.Message)
-
-			message := WebhookMessage{
-				ExternalID: externalID(
-					session.Address, chatSegment(session, parsed.Info.MessageSource),
-					senderSegment, parsed.Info.ID,
-				),
-				ConversationAddress: conversationAddressFor(session, parsed.Info.MessageSource),
-				SenderAddress:       senderAddressFor(session, parsed.Info.MessageSource),
-				Content:             *content,
-				Status:              historyStatus(webMsg, parsed, mediaErr),
-				Timestamp:           parsed.Info.Timestamp.Format(time.RFC3339),
-			}
-			// The import carries names too — the contact store is already
-			// synced when history arrives, and a year of rows that name
-			// nobody is a year the consumer can only search by number.
-			if parsed.Info.IsFromMe {
-				message.SenderName = ownName(session)
-			} else {
-				message.SenderName, message.SenderSaved = contactName(session, message.SenderAddress, parsed.Info.PushName)
-			}
-			switch {
-			case chatByJID(parsed.Info.MessageSource):
-				message.ConversationName = conversation.GetName()
-				if chat.Server == types.GroupServer {
-					if facts, ok := session.cachedGroup(chat.String()); ok {
-						stampGroup(session, &message, facts)
-					}
-					if message.ConversationName == "" {
-						message.ConversationName = session.groupName(chat.String())
-					}
-				} else if isChannel(chat) {
-					message.ConversationBroadcast = true
-					if message.ConversationName == "" {
-						message.ConversationName = session.channelName(chat.String())
-					}
-				}
-			default:
-				message.ConversationName, _ = contactName(session, message.ConversationAddress, "")
-			}
-
-			if poll := m.rememberPoll(message.ExternalID, content); poll != nil {
-				m.seedVotes(session, parsed.Info.MessageSource, message.ExternalID, poll, webMsg.GetPollUpdates())
-			}
-
-			pending.Messages = append(pending.Messages, message)
-			pending.Messages = append(pending.Messages, historyReactions(session, parsed, webMsg, message)...)
-			meetAuthor(m, session, parsed.Info)
+			pending.Messages = append(pending.Messages, rows...)
 			imported++
 			if len(pending.Messages) >= historyBatchSize {
 				if err := flush(); err != nil {
@@ -266,6 +188,113 @@ func (m *Manager) seeHistory(session *Session, data *waHistorySync.HistorySync) 
 		}
 	}
 	return nil
+}
+
+// historyLine is what one message of a history conversation posts: the message
+// with the reactions on it after it (rows), or a pin's room line, or nothing for
+// what is no line of its own. fetch has its medium downloaded, as a live one's
+// is: a history request's media are fetched, and one gone from the CDN arrives
+// as a media_placeholder saying why; a pairing's are never fetched (buildContent).
+func (m *Manager) historyLine(
+	session *Session, conversation *waHistorySync.Conversation, chat types.JID,
+	webMsg *waWeb.WebMessageInfo, fetch bool,
+) (rows []WebhookMessage, room *WebhookRoom) {
+	parsed, err := session.Client.ParseWebMessage(chat, webMsg)
+	if err != nil {
+		return nil, nil
+	}
+	if isChannel(chat) {
+		// a channel the account runs speaks with its voice
+		parsed.Info.IsFromMe = true
+	}
+
+	parsed.Message, _ = unwrap(parsed.Message)
+
+	// Changes to other messages are already in the history's copy of them:
+	// edits and revokes in their content, votes and reactions on the message
+	// they land on (seedVotes, historyReactions), an added option in its poll.
+	if parsed.Message.GetProtocolMessage() != nil ||
+		parsed.Message.GetSecretEncryptedMessage() != nil ||
+		parsed.Message.GetReactionMessage() != nil ||
+		parsed.Message.GetEncReactionMessage() != nil ||
+		parsed.Message.GetPollUpdateMessage() != nil ||
+		parsed.Message.GetPollAddOptionMessage() != nil {
+		return nil, nil
+	}
+
+	if pin := parsed.Message.GetPinInChatMessage(); pin != nil {
+		if change, ok := pinChange(session, parsed, pin); ok {
+			return nil, &change
+		}
+		return nil, nil
+	}
+
+	if saysNothing(parsed.Message) != "" {
+		return nil, nil
+	}
+
+	content, mediaErr := m.buildContent(session, parsed, fetch)
+	if content == nil {
+		content = unsupportedPart(kindOf(parsed.Message))
+	}
+
+	senderSegment := authorSegment(session, parsed.Info)
+
+	if content.ReMessageID == "" {
+		if stanza, participant := quotedRef(parsed.Message); stanza != "" {
+			content.ReMessageID = externalID(
+				session.Address, chatSegment(session, parsed.Info.MessageSource),
+				keySender(session, parsed.Info.MessageSource, senderSegment, false, participant), stanza,
+			)
+		}
+	}
+	content.Forwarded = isForwarded(parsed.Message)
+
+	message := WebhookMessage{
+		ExternalID: externalID(
+			session.Address, chatSegment(session, parsed.Info.MessageSource),
+			senderSegment, parsed.Info.ID,
+		),
+		ConversationAddress: conversationAddressFor(session, parsed.Info.MessageSource),
+		SenderAddress:       senderAddressFor(session, parsed.Info.MessageSource),
+		Content:             *content,
+		Status:              historyStatus(webMsg, parsed, mediaErr),
+		Timestamp:           parsed.Info.Timestamp.Format(time.RFC3339),
+	}
+	// The import carries names too — the contact store is already
+	// synced when history arrives, and a year of rows that name
+	// nobody is a year the consumer can only search by number.
+	if parsed.Info.IsFromMe {
+		message.SenderName = ownName(session)
+	} else {
+		message.SenderName, message.SenderSaved = contactName(session, message.SenderAddress, parsed.Info.PushName)
+	}
+	switch {
+	case chatByJID(parsed.Info.MessageSource):
+		message.ConversationName = conversation.GetName()
+		if chat.Server == types.GroupServer {
+			if facts, ok := session.cachedGroup(chat.String()); ok {
+				stampGroup(session, &message, facts)
+			}
+			if message.ConversationName == "" {
+				message.ConversationName = session.groupName(chat.String())
+			}
+		} else if isChannel(chat) {
+			message.ConversationBroadcast = true
+			if message.ConversationName == "" {
+				message.ConversationName = session.channelName(chat.String())
+			}
+		}
+	default:
+		message.ConversationName, _ = contactName(session, message.ConversationAddress, "")
+	}
+
+	if poll := m.rememberPoll(message.ExternalID, content); poll != nil {
+		m.seedVotes(session, parsed.Info.MessageSource, message.ExternalID, poll, webMsg.GetPollUpdates())
+	}
+
+	meetAuthor(m, session, parsed.Info)
+	return append([]WebhookMessage{message}, historyReactions(session, parsed, webMsg, message)...), nil
 }
 
 // conversationAlt is the other JID a history conversation names its direct chat

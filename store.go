@@ -305,6 +305,11 @@ func finishOpen(ctx context.Context, db *sql.DB, dialect string, log waLog.Logge
 		return nil, fmt.Errorf("create bridge_chats: %w", err)
 	}
 
+	// The history requests running, so that a restart ends them (historyrequest.go).
+	if err := createHistoryRequests(ctx, db); err != nil {
+		return nil, fmt.Errorf("create bridge_history_requests: %w", err)
+	}
+
 	// The dispatches' idempotency keys and their answers (dispatches.go).
 	if err := createDispatchesTable(ctx, db); err != nil {
 		return nil, err

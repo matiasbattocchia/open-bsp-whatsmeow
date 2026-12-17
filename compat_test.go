@@ -517,3 +517,19 @@ func TestWithNoRuleNoChatIsEverAnnounced(t *testing.T) {
 		t.Errorf("with no rule Ana's anchor is %+v (%v)", got, err)
 	}
 }
+
+// S8: a v0.3.0 consumer never asks for history, so it hears none but its
+// pairing's, whose batches name no request: an on-demand sync that answers no
+// request is seen and left, and no history_done comes. Catches history a consumer
+// of contract 1 never asked for posted to it.
+func TestWithNoRequestNoOnDemandHistoryIsPosted(t *testing.T) {
+	m, session, _ := judgedHarness(t, "")
+	answers(t, m, session, "ASK1", answerOf(anaJID, "P", roomAt.Add(-time.Hour)))
+	if err := m.handleHistorySync(session, &events.HistorySync{Data: historyOf(bobJID)}, HistoryAsk{}); err != nil {
+		t.Fatal(err)
+	}
+	items := readStream(t, m.stream, session.key().String(), "", 0)
+	if len(items) != 1 || strings.Contains(string(items[0].Body), `"request"`) || !strings.Contains(string(items[0].Body), ".H1") {
+		t.Errorf("with no request the stream holds %d item(s), want the pairing's batch alone: %s", len(items), items)
+	}
+}
