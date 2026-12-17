@@ -23,18 +23,25 @@ var UNDECRYPTABLE_GRACE = time.Minute
 // for the content that replaces it.
 const PLACEHOLDER_MEMORY = 24 * time.Hour
 
-func (m *Manager) handleUndecryptable(session *Session, evt *events.UndecryptableMessage) {
+// handleUndecryptable waits for a message that did not decrypt, or posts its
+// placeholder, when the rule admits its chat. A chat the rule refuses gets
+// neither: what came back of the message would be refused the same.
+func (m *Manager) handleUndecryptable(session *Session, evt *events.UndecryptableMessage) error {
 	if session.Address == "" {
-		return
+		return nil
 	}
 	if evt.Info.Chat == types.StatusBroadcastJID || isChannel(evt.Info.Chat) {
-		return
+		return nil
 	}
 	// WhatsApp's own apps show nothing for these: the failure of something that
 	// was never a message of its own, as a reaction is not.
 	if evt.DecryptFailMode == events.DecryptFailHide {
 		m.log.Debugf("Message %s did not decrypt, and WhatsApp hides such failures", evt.Info.ID)
-		return
+		return nil
+	}
+	chat, alt := messageChat(evt.Info.MessageSource)
+	if verdict, err := m.admit(session, chat, alt, lineTraffic); err != nil || !verdict.admits() {
+		return err
 	}
 	// A view-once medium is never sent to linked devices, nor is a message in a
 	// group whose chat is restricted: neither will come back.
@@ -42,10 +49,10 @@ func (m *Manager) handleUndecryptable(session *Session, evt *events.Undecryptabl
 		switch evt.UnavailableType {
 		case events.UnavailableTypeViewOnce:
 			m.postPlaceholder(session, evt.Info, "viewOnce")
-			return
+			return nil
 		case events.UnavailableTypeSenderDrop:
 			m.postPlaceholder(session, evt.Info, "senderDrop")
-			return
+			return nil
 		}
 	}
 	m.log.Warnf("Message %s from %s did not decrypt; waiting %s for it", evt.Info.ID, evt.Info.Sender, UNDECRYPTABLE_GRACE)
@@ -54,6 +61,7 @@ func (m *Manager) handleUndecryptable(session *Session, evt *events.Undecryptabl
 		m.log.Warnf("Message %s never decrypted: posting its placeholder", info.ID)
 		m.postPlaceholder(session, info, "undecryptable")
 	})
+	return nil
 }
 
 // postPlaceholder posts the row of a message the bridge holds nothing of.

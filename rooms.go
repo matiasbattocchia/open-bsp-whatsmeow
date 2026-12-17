@@ -143,6 +143,40 @@ func viewChange(session *Session, evt any) (room WebhookRoom, ok bool) {
 	}, true
 }
 
+// viewChat is the chat a change to the account's view of a chat names, read off
+// the event alone, for the rule to judge before the line is shaped: ok is false
+// for an event that is no such change.
+func viewChat(evt any) (types.JID, bool) {
+	var chat types.JID
+	switch v := evt.(type) {
+	case *events.Star:
+		chat = v.ChatJID
+	case *events.Archive:
+		chat = v.JID
+	case *events.Mute:
+		chat = v.JID
+	case *events.Pin:
+		chat = v.JID
+	case *events.MarkChatAsRead:
+		chat = v.JID
+	case *events.ClearChat:
+		chat = v.JID
+	case *events.DeleteChat:
+		chat = v.JID
+	case *events.LabelAssociationChat:
+		chat = v.JID
+	case *events.AppState:
+		if len(v.Index) < 2 || v.Index[0] != appstate.IndexLock || v.GetLockChatAction() == nil {
+			return chat, false
+		}
+		chat, _ = types.ParseJID(v.Index[1])
+	default:
+		return chat, false
+	}
+	chat = chat.ToNonAD()
+	return chat, !chat.IsEmpty() && chat != types.StatusBroadcastJID
+}
+
 // favoriteChanges reads the favorites mutation, which carries the whole list:
 // each chat that came onto it or left it since the last one is a line. The first
 // list a process sees has nothing to compare with and only sets the baseline.
@@ -407,6 +441,7 @@ func (m *Manager) postRoom(session *Session, room WebhookRoom) error {
 		// a direct chat is its peer, and the peer's name names it
 		room.Name, _ = contactName(session, room.Address, "")
 	}
+	room.Broadcast = err == nil && isChannel(chat)
 	if group {
 		session.noteGroupName(room.Address, room.Name)
 		// read after the rename has kept the subject it replaces

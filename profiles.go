@@ -117,6 +117,14 @@ func (m *Manager) meet(session *Session, jid, alt types.JID) {
 	m.enqueue(session, queuedPerson{address: address, jid: jid.ToNonAD()})
 }
 
+// metHere answers whether the account met the person in this process: in a chat
+// its rule admitted, since nothing else is met.
+func (q *profileQueue) metHere(address string) bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return q.met[address]
+}
+
 // enqueue puts a person in line for a read, the queue's lock held.
 func (m *Manager) enqueue(session *Session, person queuedPerson) {
 	queue := &session.profiles
@@ -125,6 +133,23 @@ func (m *Manager) enqueue(session *Session, person queuedPerson) {
 		queue.running = true
 		go m.readProfiles(session)
 	}
+}
+
+// personChanged is WhatsApp saying somebody's picture or about changed, judged
+// first: the account's own is always read again, anybody else's only while the
+// rule admits them on the contacts feed (admitsPerson).
+func (m *Manager) personChanged(session *Session, jid types.JID) error {
+	if session.Address == "" || jid.IsEmpty() || jid.Server == types.GroupServer ||
+		jid.Server == types.BroadcastServer || jid.Server == types.NewsletterServer {
+		return nil
+	}
+	if !slices.Contains(ownUsers(session), jid.User) {
+		if admitted, err := m.admitsPerson(session, jid, types.JID{}); err != nil || !admitted {
+			return err
+		}
+	}
+	m.profileChanged(session, jid)
+	return nil
 }
 
 // profileChanged is WhatsApp saying somebody's picture or about changed. The

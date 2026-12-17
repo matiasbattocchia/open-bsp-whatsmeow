@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"go.mau.fi/whatsmeow/proto/waHistorySync"
 	"go.mau.fi/whatsmeow/proto/waWeb"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
@@ -42,12 +43,17 @@ func (m *Manager) handleHistorySync(session *Session, evt *events.HistorySync, a
 		syncType, session.Address,
 		len(evt.Data.GetConversations()), len(evt.Data.GetPushnames()))
 
-	// PUSH_NAME syncs: contact names.
+	// PUSH_NAME syncs: contact names, each judged as the contacts feed is.
 	if pushnames := evt.Data.GetPushnames(); len(pushnames) > 0 {
 		batch := WebhookBatch{OrganizationAddress: session.Address, History: true}
 		for _, pushname := range pushnames {
 			jid, err := types.ParseJID(pushname.GetID())
 			if err != nil || pushname.GetPushname() == "" {
+				continue
+			}
+			if admitted, err := m.admitsPerson(session, jid, types.JID{}); err != nil {
+				return err
+			} else if !admitted {
 				continue
 			}
 			batch.Contacts = append(batch.Contacts, WebhookContact{
@@ -88,6 +94,15 @@ func (m *Manager) handleHistorySync(session *Session, evt *events.HistorySync, a
 	for _, conversation := range evt.Data.GetConversations() {
 		chat, err := types.ParseJID(conversation.GetID())
 		if err != nil || chat == types.StatusBroadcastJID {
+			continue
+		}
+		// each conversation is judged by its chat, before a channel's role is read
+		verdict, err := m.admit(session, chat, conversationAlt(conversation, chat), lineTraffic)
+		if err != nil {
+			return err
+		}
+		if !verdict.admits() {
+			skipped += len(conversation.GetMessages())
 			continue
 		}
 		if isChannel(chat) && !runsChannel(session, chat) {
@@ -180,8 +195,11 @@ func (m *Manager) handleHistorySync(session *Session, evt *events.HistorySync, a
 					if message.ConversationName == "" {
 						message.ConversationName = session.groupName(chat.String())
 					}
-				} else if message.ConversationName == "" && isChannel(chat) {
-					message.ConversationName = session.channelName(chat.String())
+				} else if isChannel(chat) {
+					message.ConversationBroadcast = true
+					if message.ConversationName == "" {
+						message.ConversationName = session.channelName(chat.String())
+					}
 				}
 			default:
 				message.ConversationName, _ = contactName(session, message.ConversationAddress, "")
@@ -230,6 +248,26 @@ func (m *Manager) handleHistorySync(session *Session, evt *events.HistorySync, a
 		syncType, session.Address, imported, skipped)
 	stubs.log(m.log, session.Address)
 	return nil
+}
+
+// conversationAlt is the other JID a history conversation names its direct chat
+// by: its number beside a LID, its LID beside a number.
+func conversationAlt(conversation *waHistorySync.Conversation, chat types.JID) types.JID {
+	var other string
+	switch chat.Server {
+	case types.HiddenUserServer:
+		other = conversation.GetPnJID()
+	case types.DefaultUserServer:
+		other = conversation.GetLidJID()
+	}
+	if other == "" {
+		return types.JID{}
+	}
+	jid, err := types.ParseJID(other)
+	if err != nil {
+		return types.JID{}
+	}
+	return jid
 }
 
 // STUB_SAMPLES is how many of one kind of system line the import log shows.

@@ -8,14 +8,16 @@ import (
 	"go.mau.fi/whatsmeow/types"
 )
 
-// waWire is what the read family and the dispatch ask of WhatsApp: the session's
-// own client answers it, and a test answers in its place (Manager.wire).
+// waWire is what the read family, the dispatch and intake's media ask of
+// WhatsApp: the session's own client answers it, and a test answers in its place
+// (Manager.wire).
 type waWire interface {
 	IsConnected() bool
 	IsOnWhatsApp(ctx context.Context, phones []string) ([]types.IsOnWhatsAppResponse, error)
 	GetGroupInfo(ctx context.Context, jid types.JID) (*types.GroupInfo, error)
 	GetProfilePictureInfo(ctx context.Context, jid types.JID, params *whatsmeow.GetProfilePictureParams) (*types.ProfilePictureInfo, error)
 	SendMessage(ctx context.Context, to types.JID, message *waE2E.Message, extra ...whatsmeow.SendRequestExtra) (whatsmeow.SendResponse, error)
+	Download(ctx context.Context, msg whatsmeow.DownloadableMessage) ([]byte, error)
 }
 
 // askOnWhatsApp is IsOnWhatsApp over the session's wire, within the account's

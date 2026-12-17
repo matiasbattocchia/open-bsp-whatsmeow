@@ -127,7 +127,7 @@ The bridge sends each field when it knows it.
 | `sender_name` | used: `contacts_addresses.extra.name` | stored on the line's sender |
 | `sender_saved` | ignored | stored (`SENDER_SAVED`) |
 | `conversation_name` | used: `conversations.name` | used (name cache), stored on the conversation |
-| `conversation_members`, `conversation_admin`, `conversation_community` | ignored | stored, the conversation's facts |
+| `conversation_members`, `conversation_admin`, `conversation_community`, `conversation_broadcast` (a channel's post) | ignored | stored, the conversation's facts |
 | `muted`, `archived` | used: `conversations.extra` | stored, the line's marks |
 | `status`: absent live, explicit on echoes and history | stored: absence arms automation | stored |
 | `content.mentions` | stored | stored (`payload.mentions`), tokens named |
@@ -169,7 +169,7 @@ The bridge sends every field below on `rooms`.
 | `view.pinned`, `read`, `cleared`, `deleted`, `blocked`, `locked`, `favorite`, `labels` | `Pin`, `MarkChatAsRead`, `ClearChat`, `DeleteChat`, `Blocklist`, `AppState` (lock, favorites), `LabelAssociationChat` | ignored | stored |
 | `view.starred`, `message`: a message the account starred, or unstarred | `Star` | ignored | stored; the line's `ref` is the message |
 | `muted`, `archived`: the chat's marks on any other line | | ignored: the line that moves them is a `view`, and messages carry them | stored, the line's marks |
-| `members`, `admin`, `community` | the group's cached facts | ignored | stored with a change; ignored on a line with none, as messages carry them |
+| `members`, `admin`, `community`; `broadcast` on a channel's line | the group's cached facts | ignored | stored with a change; ignored on a line with none, as messages carry them |
 | `timestamp` | | ignored | the line's time |
 | `pinned`, `message`, `until`: a message pinned for everyone, or unpinned | `pinInChatMessage` | ignored | stored: `pinned`, `until`; the line's `ref` is the message |
 

@@ -25,6 +25,15 @@ type fakeWire struct {
 	groupInfo  func(types.JID) (*types.GroupInfo, error)
 	picture    func(types.JID, *whatsmeow.GetProfilePictureParams) (*types.ProfilePictureInfo, error)
 	send       func(types.JID, *waE2E.Message, whatsmeow.SendRequestExtra) (whatsmeow.SendResponse, error)
+	download   func(whatsmeow.DownloadableMessage) ([]byte, error)
+}
+
+func (f *fakeWire) Download(_ context.Context, msg whatsmeow.DownloadableMessage) ([]byte, error) {
+	f.count("Download")
+	if f.download == nil {
+		return nil, errors.New("no medium to download")
+	}
+	return f.download(msg)
 }
 
 func (f *fakeWire) count(call string) {

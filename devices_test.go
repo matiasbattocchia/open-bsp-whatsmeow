@@ -139,6 +139,7 @@ func stateAt(t *testing.T, path string) map[string][][]any {
 // session is held locked: never dialled, its consumer told once, its calls
 // answered 503 keys_unavailable, and the logout whatsmeow would hand over, its
 // save and its delete change nothing. Every row is byte for byte what it was.
+// Its rule and its window, which need no keys, are written all the same.
 func TestASessionWhoseKeysDoNotOpenIsLockedAndKeptIntact(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -218,9 +219,6 @@ func TestASessionWhoseKeysDoNotOpenIsLockedAndKeptIntact(t *testing.T) {
 				{http.MethodGet, "/sessions/" + key.String() + "/people/5491199990000/picture", ""},
 				{http.MethodGet, "/sessions/" + key.String() + "/chats/120363000000000001@g.us/members", ""},
 				{http.MethodGet, "/sessions/" + key.String() + "/contacts", ""},
-				{http.MethodGet, "/sessions/" + key.String() + "/filter", ""},
-				{http.MethodPut, "/sessions/" + key.String() + "/filter", `{"revision": "r1", "mode": "all"}`},
-				{http.MethodPatch, "/sessions/" + key.String(), `{"window_hours": 24}`},
 			} {
 				if resp, data := contractCall(t, server, call.method, call.path, "", call.body); resp.StatusCode != http.StatusServiceUnavailable ||
 					!bytes.Contains(data, []byte(`"code":"keys_unavailable"`)) {
@@ -249,6 +247,21 @@ func TestASessionWhoseKeysDoNotOpenIsLockedAndKeptIntact(t *testing.T) {
 			if len(before["whatsmeow_device"]) != 1 || len(before["whatsmeow_sessions"]) != 1 ||
 				len(before["bridge_sealed_keys"]) != 1 || len(before["bridge_sessions"]) != 1 {
 				t.Errorf("the store is not what the pairing left: %v", before)
+			}
+
+			// what needs no keys works: its consumer writes its rule and its window
+			// at its own start, whatever the session's state
+			for _, call := range []struct{ method, path, body string }{
+				{http.MethodPut, "/sessions/" + key.String() + "/filter", `{"revision": "r1", "mode": "all"}`},
+				{http.MethodGet, "/sessions/" + key.String() + "/filter", ""},
+				{http.MethodPatch, "/sessions/" + key.String(), `{"window_hours": 24}`},
+			} {
+				if resp, data := contractCall(t, server, call.method, call.path, "", call.body); resp.StatusCode != http.StatusOK {
+					t.Errorf("%s %s: %d %s", call.method, call.path, resp.StatusCode, data)
+				}
+			}
+			if got := storedRevision(t, m.store, key.String()); got != "r1" || session.window() != 24*time.Hour {
+				t.Errorf("the locked session keeps rule %q and window %s", got, session.window())
 			}
 		})
 	}

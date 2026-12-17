@@ -20,7 +20,9 @@ import (
 // is judged by its chat. This file holds the rule, where it is kept, the routes that
 // write and read it, and the judge. The judge is pure: it sees what an event handler
 // already holds of an item's chat (filterItem), reads nothing, and answers a
-// verdict. Judging at intake is the event handlers' to do.
+// verdict. Intake judges each event first, before it downloads, reads or keeps
+// anything of it (events.go, history.go), and a dispatch into a chat the rule
+// refuses is not sent (server.go).
 
 // A rule's two modes.
 const (
@@ -273,6 +275,86 @@ func (s *Session) directChat(item filterItem, chat, alt types.JID) (filterItem, 
 	return item, nil
 }
 
+// errUnjudged is an item intake could not judge: the rule did not read, or the
+// LID map. It is held back, never dropped, and no try of its message is counted
+// for it (intake.go): nothing is wrong with the message, and it is judged once
+// the rule reads (API.md: a rule that cannot be read stops intake until it can
+// be, and nothing is lost for it).
+var errUnjudged = errors.New("not judged")
+
+// admit judges an item of chat at intake, before anything that costs: what it
+// answers is the verdict, or errUnjudged.
+func (m *Manager) admit(session *Session, chat, alt types.JID, line itemLine) (filterVerdict, error) {
+	verdict, err := m.judgeChat(session, chat, alt, line)
+	if err != nil {
+		return verdict, fmt.Errorf("%w: %w", errUnjudged, err)
+	}
+	return verdict, nil
+}
+
+// messageChat is the chat a message (or its receipt, its typing) is judged by,
+// with the other JID the event names for it: its chat, except a message through
+// a broadcast list from somebody else, which is judged by the direct chat with its
+// author (API.md, What decides for each item). The account's own message to a
+// list is the list's.
+func messageChat(source types.MessageSource) (chat, alt types.JID) {
+	switch {
+	case source.Chat.Server == types.BroadcastServer && !source.IsFromMe && !source.Sender.IsEmpty():
+		return source.Sender.ToNonAD(), source.SenderAlt
+	case source.IsFromMe:
+		return source.Chat, source.RecipientAlt
+	}
+	return source.Chat, source.SenderAlt
+}
+
+// admitsPerson judges a person's line on the contacts feed, a name or a profile,
+// by the chat the person was met in (API.md): somebody the account met in a chat
+// the rule admitted, in this process or read since, passes; anybody else passes as
+// the direct chat with them does. The account's own profile is no line of the
+// feed: it is the profile word, which always passes.
+func (m *Manager) admitsPerson(session *Session, jid, alt types.JID) (bool, error) {
+	rule, err := m.store.Filter(context.Background(), session.key().String())
+	if err != nil {
+		return false, fmt.Errorf("%w: %w", errUnjudged, err)
+	}
+	if rule == nil {
+		return true, nil
+	}
+	address := canonicalUser(session, jid.ToNonAD(), alt)
+	if session.profiles.metHere(address) {
+		return true, nil
+	}
+	verdict, err := m.admit(session, jid.ToNonAD(), alt, lineTraffic)
+	if err != nil || verdict.admits() {
+		return verdict.admits(), err
+	}
+	read, err := m.store.ProfileRead(context.Background(), session.key().String(), address)
+	if err != nil {
+		return false, fmt.Errorf("%w: %w", errUnjudged, err)
+	}
+	return read, nil
+}
+
+// watchedFirst answers whether the session's rule admits a send into a chat, as
+// the dispatch wrote it or as WhatsApp files it: either admitted is enough
+// (API.md, Watch it first). Refused, it writes 409 outside_filter, and nothing is
+// sent: the consumer watches the chat, then sends.
+func (s *Server) watchedFirst(w http.ResponseWriter, r *http.Request, session *Session, written, filed types.JID) bool {
+	for _, chat := range []types.JID{written, filed} {
+		verdict, err := s.manager.judgeChat(session, chat, types.JID{}, lineTraffic)
+		if err != nil {
+			apiError(w, r, http.StatusInternalServerError, "", "the session's rule cannot be read: "+err.Error(), nil)
+			return false
+		}
+		if verdict.admits() {
+			return true
+		}
+	}
+	apiError(w, r, http.StatusConflict, "outside_filter",
+		fmt.Sprintf("%s is outside session %s's filter: watch it first", chatKey(written.String()), session.key()), nil)
+	return false
+}
+
 // judgeChat judges an item of a session's chat by the session's rule, as intake
 // does. With no rule it answers at once, reading nothing of the chat. An error
 // means it could not judge, the verdict meaningless: the rule cannot be read, or
@@ -477,11 +559,13 @@ func (m *Manager) statusOf(ctx context.Context, session *Session) (SessionStatus
 }
 
 // filterSession answers the session a filter route names, which must be one the
-// bridge holds; ok is false once the refusal is written.
+// bridge holds; ok is false once the refusal is written. A locked session's rule
+// is written and read all the same: it needs no keys, and its consumer writes it
+// at its own start, whatever the session's state.
 func (s *Server) filterSession(w http.ResponseWriter, r *http.Request) (*Session, bool) {
 	contract2Route(r)
 	ref := r.PathValue("session")
-	session, ok := s.session(w, r, ref)
+	session, ok := s.resolve(w, r, ref)
 	if ok && session == nil {
 		apiError(w, r, http.StatusNotFound, "unknown_session", "unknown session "+ref, nil)
 		return nil, false

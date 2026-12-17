@@ -113,6 +113,11 @@ func (m *Manager) handleEvent(session *Session, evt any) bool {
 	}
 
 	key, id := session.key().String(), message.Info.ID
+	if errors.Is(err, errUnjudged) {
+		// nothing is wrong with the message: it waits for its rule, uncounted
+		m.log.Errorf("Message %s for %s held back until its rule reads: %v", id, key, err)
+		return false
+	}
 	if err == nil {
 		if m.tries.failed(key, id) {
 			if _, err := m.store.DB.Exec(`
@@ -406,6 +411,13 @@ func (m *Manager) importPending(session *Session) {
 					m.log.Warnf("Delete the history sync from WhatsApp's server failed: %v", err)
 				}
 			}
+			continue
+		}
+		if errors.Is(err, errUnjudged) {
+			// nothing is wrong with the sync: it waits for its rule, uncounted
+			wait := INTAKE_BACKOFF[0]
+			m.log.Errorf("History sync for %s held back until its rule reads, again in %s: %v", key, wait, err)
+			time.Sleep(wait)
 			continue
 		}
 		if !fetched && row.unread == nil && !session.Client.IsConnected() {

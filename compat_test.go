@@ -477,3 +477,23 @@ func TestAV030ConsumersHearAPairingsHistoryAsBefore(t *testing.T) {
 		t.Errorf("a pairing with no_history heard %+v", items)
 	}
 }
+
+// S5b: a v0.3.0 consumer writes no rule, and intake keeps what v0.3.0 kept: a
+// 600-member group's message, its medium downloaded, its typing and a receipt in
+// it. Catches the judge refusing what no rule refuses.
+func TestWithNoRuleIntakeKeepsWhatV030Kept(t *testing.T) {
+	m, session, wire := judgedHarness(t, "")
+	session.noteGroup(&types.GroupInfo{JID: largeJID, ParticipantCount: 600})
+	inGroup := types.MessageSource{Chat: largeJID, Sender: anaJID, IsGroup: true}
+	handled(t, m, session,
+		imageIn(largeJID, anaJID, "G1"),
+		&events.ChatPresence{MessageSource: inGroup, State: types.ChatPresenceComposing},
+		&events.Receipt{MessageSource: inGroup, MessageIDs: []types.MessageID{"G0"}, Timestamp: roomAt, Type: types.ReceiptTypeRead},
+	)
+	if items := readStream(t, m.stream, session.key().String(), "", 0); len(items) != 3 {
+		t.Errorf("with no rule, the large group's traffic left %d item(s), want 3", len(items))
+	}
+	if n := wire.asked("Download"); n != 1 {
+		t.Errorf("with no rule, the group's image was downloaded %d time(s), want 1", n)
+	}
+}

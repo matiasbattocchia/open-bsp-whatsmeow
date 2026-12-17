@@ -119,7 +119,7 @@ func (m *Manager) handle(session *Session, evt any) error {
 		}
 
 	case *events.UndecryptableMessage:
-		m.handleUndecryptable(session, v)
+		return m.handleUndecryptable(session, v)
 
 	case *events.AppStateSyncError:
 		m.recoverAppState(session, v)
@@ -146,15 +146,19 @@ func (m *Manager) handle(session *Session, evt any) error {
 		return m.handleChatPresence(session, v)
 
 	case *events.GroupInfo:
-		// whatever moved, the group's facts are read afresh by its next line
-		session.forgetGroup(v.JID.ToNonAD().String())
-		if change, ok := groupChange(session, v); ok {
-			return m.postRoom(session, change)
-		}
+		return m.handleGroupInfo(session, v)
 
 	case *events.JoinedGroup:
-		session.forgetGroup(v.JID.ToNonAD().String())
-		return m.postRoom(session, joinedGroup(session, v))
+		// the account's own arrival is a membership line, judged by mode and lists
+		group := v.JID.ToNonAD()
+		verdict, err := m.admit(session, group, types.JID{}, lineMembership)
+		if err != nil {
+			return err
+		}
+		session.forgetGroup(group.String())
+		if verdict.admits() {
+			return m.postRoom(session, joinedGroup(session, v))
+		}
 
 	case *events.NewsletterJoin:
 		session.noteChannel(v.ID.ToNonAD().String(), &v.NewsletterMetadata)
@@ -163,19 +167,22 @@ func (m *Manager) handle(session *Session, evt any) error {
 		session.forgetChannel(v.ID.ToNonAD().String())
 
 	case *events.Picture:
-		m.profileChanged(session, v.JID)
+		if v.JID.Server != types.GroupServer {
+			return m.personChanged(session, v.JID)
+		}
+		if verdict, err := m.admit(session, v.JID, types.JID{}, lineTraffic); err != nil || !verdict.admits() {
+			return err
+		}
 		if change, ok := pictureChange(session, v); ok {
 			return m.postRoom(session, change)
 		}
 
 	case *events.UserAbout:
-		m.profileChanged(session, v.JID)
+		return m.personChanged(session, v.JID)
 
 	case *events.Archive, *events.Mute, *events.Pin, *events.MarkChatAsRead,
 		*events.ClearChat, *events.DeleteChat, *events.LabelAssociationChat, *events.Star:
-		if change, ok := viewChange(session, v); ok {
-			return m.postRoom(session, change)
-		}
+		return m.postView(session, v)
 
 	case *events.LabelEdit:
 		session.rooms.noteLabel(v.LabelID, v.Action.GetName(), v.Action.GetDeleted())
@@ -183,31 +190,102 @@ func (m *Manager) handle(session *Session, evt any) error {
 	case *events.AppState:
 		// the bare mutation, which every typed one above also arrives as: only the
 		// lock and the favorites have nothing else to arrive as
-		if change, ok := viewChange(session, v); ok {
-			if err := m.postRoom(session, change); err != nil {
-				return err
-			}
+		if err := m.postView(session, v); err != nil {
+			return err
 		}
-		for _, change := range favoriteChanges(session, v) {
-			if err := m.postRoom(session, change); err != nil {
-				return err
-			}
-		}
+		// the whole list is the baseline, refused chats in it too; only the lines
+		// are judged
+		return m.postAdmitted(session, favoriteChanges(session, v)...)
 
 	case *events.Blocklist:
 		if v.Action == events.BlocklistActionModify {
 			m.log.Warnf("Blocklist for %s changed without saying how — no line", session.Address)
 		}
-		for _, change := range blockChanges(session, v) {
-			if err := m.postRoom(session, change); err != nil {
-				return err
-			}
-		}
+		return m.postAdmitted(session, blockChanges(session, v)...)
 
 	case *events.CallOffer, *events.CallAccept, *events.CallTerminate,
 		*events.CallReject, *events.CallOfferNotice:
+		// a call rings and ends in different events, so each is followed whatever
+		// the rule says of its chat; only its line is judged
 		if change, ok := callChange(session, v); ok {
-			return m.postRoom(session, change)
+			return m.postAdmitted(session, change)
+		}
+	}
+	return nil
+}
+
+// handleGroupInfo posts a group's change as its room's line, judged by the facts
+// the session held of the group when the change came: the change makes them
+// forgotten, and a group of unknown size passes watch_only. A change the rule
+// refuses as the group's traffic may still say who came or went, which a
+// membership line says under the rule's mode and lists alone.
+func (m *Manager) handleGroupInfo(session *Session, v *events.GroupInfo) error {
+	group := v.JID.ToNonAD()
+	verdict, err := m.admit(session, group, types.JID{}, lineTraffic)
+	if err != nil {
+		return err
+	}
+	// whatever moved, the group's facts are read afresh by its next line
+	session.forgetGroup(group.String())
+	change, ok := groupChange(session, v)
+	if !ok {
+		return nil
+	}
+	if !verdict.admits() {
+		if len(change.Joined) == 0 && len(change.Left) == 0 {
+			return nil
+		}
+		if verdict, err = m.admit(session, group, types.JID{}, lineMembership); err != nil || !verdict.admits() {
+			return err
+		}
+		change = membershipOf(change)
+	}
+	return m.postRoom(session, change)
+}
+
+// membershipOf is the part of a group's change that says who came in or went
+// out, and who did it.
+func membershipOf(change WebhookRoom) WebhookRoom {
+	return WebhookRoom{
+		Address:   change.Address,
+		Joined:    change.Joined,
+		Left:      change.Left,
+		By:        change.By,
+		Reason:    change.Reason,
+		Timestamp: change.Timestamp,
+	}
+}
+
+// postView posts the account's own view of a chat changing, when the rule admits
+// the chat: judged on the chat the event names, before the line is shaped, which
+// for a channel reads whether the account runs it.
+func (m *Manager) postView(session *Session, evt any) error {
+	chat, ok := viewChat(evt)
+	if !ok {
+		return nil
+	}
+	if verdict, err := m.admit(session, chat, types.JID{}, lineTraffic); err != nil || !verdict.admits() {
+		return err
+	}
+	if change, ok := viewChange(session, evt); ok {
+		return m.postRoom(session, change)
+	}
+	return nil
+}
+
+// postAdmitted posts each room's line whose chat the rule admits, judged by the
+// line's address.
+func (m *Manager) postAdmitted(session *Session, rooms ...WebhookRoom) error {
+	for _, room := range rooms {
+		verdict, err := m.admit(session, addressJID(room.Address), types.JID{}, lineTraffic)
+		if err != nil {
+			return err
+		}
+		if !verdict.admits() {
+			continue
+		}
+		if err := m.postRoom(session, room); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -810,7 +888,7 @@ func (m *Manager) buildContent(session *Session, evt *events.Message, downloadMe
 		return placeholder, errMediaNotImported
 	}
 
-	data, err := session.Client.Download(context.Background(), media.source)
+	data, err := m.wireOf(session).Download(context.Background(), media.source)
 	if err != nil {
 		return placeholder, fmt.Errorf("download media: %w", err)
 	}
@@ -920,6 +998,7 @@ func (m *Manager) editFor(
 			stampEdit(session, edit, facts)
 		}
 	}
+	edit.ConversationBroadcast = isChannel(evt.Info.Chat)
 	return edit
 }
 
@@ -1038,14 +1117,7 @@ func (m *Manager) openReaction(
 // edits/revokes arrays (keyed by the ORIGINAL external id, and carrying its chat
 // and sender, so the consumer can keep one that comes before its original), and
 // a direct chat's disappearing timer into its room's line.
-// A history sync's notification from the account's own phone is kept for import
-// (keepHistorySync). Other protocol messages (app state, key distribution, ...)
-// are internal noise and ignored.
 func (m *Manager) handleProtocolMessage(session *Session, evt *events.Message, pm *waE2E.ProtocolMessage) error {
-	// whatsmeow reads one only from the account itself, and so does the bridge
-	if notif := pm.GetHistorySyncNotification(); notif != nil && evt.Info.IsFromMe {
-		return m.keepHistorySync(session, notif)
-	}
 	batch := WebhookBatch{OrganizationAddress: session.Address}
 	key := pm.GetKey()
 	// the edit/revoke's OWN identity: the carrier protocol message, addressed like any
@@ -1096,6 +1168,18 @@ func (m *Manager) handleProtocolMessage(session *Session, evt *events.Message, p
 	return nil
 }
 
+// chatProtocol is whether a protocol message is something said in its chat: an
+// edit, a revoke, a direct chat's disappearing timer. The rest (a history sync,
+// app-state keys, key distribution, …) are the devices' own bookkeeping, no
+// traffic of any chat, and are neither judged nor posted.
+func chatProtocol(pm *waE2E.ProtocolMessage) bool {
+	switch pm.GetType() {
+	case waE2E.ProtocolMessage_REVOKE, waE2E.ProtocolMessage_MESSAGE_EDIT, waE2E.ProtocolMessage_EPHEMERAL_SETTING:
+		return true
+	}
+	return false
+}
+
 func (m *Manager) handleMessage(session *Session, evt *events.Message) error {
 	if session.Address == "" {
 		return nil // still pairing
@@ -1110,11 +1194,6 @@ func (m *Manager) handleMessage(session *Session, evt *events.Message) error {
 	if evt.Info.Chat == types.StatusBroadcastJID {
 		return nil
 	}
-	if isChannel(evt.Info.Chat) {
-		if evt = m.channelPost(session, evt); evt == nil {
-			return nil
-		}
-	}
 
 	// Whatever wraps the message — a spoiler, a status mention, a group's status —
 	// it is read as what it wraps.
@@ -1124,7 +1203,35 @@ func (m *Manager) handleMessage(session *Session, evt *events.Message) error {
 		evt.Message = message
 	}
 
-	if pm := evt.Message.GetProtocolMessage(); pm != nil {
+	pm := evt.Message.GetProtocolMessage()
+	// A history sync rides a message in the account's own chat, from its phone; it
+	// is kept for import, where each of its conversations is judged by its chat.
+	if notif := pm.GetHistorySyncNotification(); notif != nil && evt.Info.IsFromMe {
+		return m.keepHistorySync(session, notif)
+	}
+	if pm != nil && !chatProtocol(pm) {
+		m.log.Debugf("Protocol message %s (%s) has no content of its own", evt.Info.ID, pm.GetType())
+		return nil
+	}
+
+	// The rule judges the message by its chat before anything costs: a channel's
+	// role, a medium, a group's facts, a poll kept, a person met.
+	chat, alt := messageChat(evt.Info.MessageSource)
+	verdict, err := m.admit(session, chat, alt, lineTraffic)
+	if err != nil {
+		return err
+	}
+	if !verdict.admits() {
+		return nil
+	}
+
+	if isChannel(evt.Info.Chat) {
+		if evt = m.channelPost(session, evt); evt == nil {
+			return nil
+		}
+	}
+
+	if pm != nil {
 		return m.handleProtocolMessage(session, evt, pm)
 	}
 
@@ -1236,6 +1343,7 @@ func (m *Manager) postMessage(session *Session, evt *events.Message, content *Me
 		message.ConversationName = session.groupName(chat.String())
 	case isChannel(chat):
 		message.ConversationName = session.channelName(chat.String())
+		message.ConversationBroadcast = true
 	case evt.Info.IsGroup:
 		message.ConversationName = session.groupName(chat.String())
 	default:
@@ -1318,6 +1426,10 @@ func (m *Manager) handleChatPresence(session *Session, evt *events.ChatPresence)
 	if !ok {
 		return nil
 	}
+	chat, alt := messageChat(evt.MessageSource)
+	if verdict, err := m.admit(session, chat, alt, lineTraffic); err != nil || !verdict.admits() {
+		return err
+	}
 	batch := WebhookBatch{OrganizationAddress: session.Address, Typing: []WebhookTyping{typing}}
 	if err := m.outbox.Deliver(session, batch); err != nil {
 		return fmt.Errorf("post typing for %s: %w", evt.Chat, err)
@@ -1378,6 +1490,11 @@ func (m *Manager) handleReceipt(session *Session, evt *events.Receipt) error {
 		// the devices' own bookkeeping: retries, the sender's other devices, errors
 		m.log.Debugf("Receipt %s for %v says nothing of the message", evt.Type, evt.MessageIDs)
 		return nil
+	}
+
+	chat, alt := messageChat(evt.MessageSource)
+	if verdict, err := m.admit(session, chat, alt, lineTraffic); err != nil || !verdict.admits() {
+		return err
 	}
 
 	// The message AUTHOR segment of the external ID. Receipts from others are

@@ -146,7 +146,8 @@ type WebhookTyping struct {
 // mutes the chat or lifts it: that line is the news of the silence, and a
 // silenced line would hide it. A group's line carries what its messages say
 // of the group: Members, how many are in it; Admin, the account an admin or
-// super-admin there; Community, the name of the community it belongs to.
+// super-admin there; Community, the name of the community it belongs to. A
+// channel's line says Broadcast, as its posts do.
 type WebhookRoom struct {
 	Address      string        `json:"address"`
 	Name         string        `json:"name,omitempty"`
@@ -183,6 +184,7 @@ type WebhookRoom struct {
 	Members      int           `json:"members,omitempty"`
 	Admin        bool          `json:"admin,omitempty"`
 	Community    string        `json:"community,omitempty"`
+	Broadcast    bool          `json:"broadcast,omitempty"`
 }
 
 // roomLink is another group tied to this one.
@@ -254,9 +256,12 @@ type WebhookMessage struct {
 	// members it has, whether the account is an admin or super-admin there,
 	// and the name of the community it belongs to. Absent on every other
 	// chat, and while the bridge cannot read the group.
-	ConversationMembers   int            `json:"conversation_members,omitempty"`
-	ConversationAdmin     bool           `json:"conversation_admin,omitempty"`
-	ConversationCommunity string         `json:"conversation_community,omitempty"`
+	ConversationMembers   int    `json:"conversation_members,omitempty"`
+	ConversationAdmin     bool   `json:"conversation_admin,omitempty"`
+	ConversationCommunity string `json:"conversation_community,omitempty"`
+	// A channel's post: the chat is a broadcast, the fact a rule's
+	// watch_only.broadcast judges.
+	ConversationBroadcast bool           `json:"conversation_broadcast,omitempty"`
 	Content               MessageContent `json:"content"`
 	// Omitted for live messages (arms OpenBSP automation via the pending
 	// default); explicit for history/echoes so they stay inert.
@@ -305,6 +310,7 @@ type WebhookEdit struct {
 	ConversationMembers   int    `json:"conversation_members,omitempty"`
 	ConversationAdmin     bool   `json:"conversation_admin,omitempty"`
 	ConversationCommunity string `json:"conversation_community,omitempty"`
+	ConversationBroadcast bool   `json:"conversation_broadcast,omitempty"`
 }
 
 type WebhookRevoke struct {

@@ -3,16 +3,25 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
+	"go.mau.fi/whatsmeow"
+	"go.mau.fi/whatsmeow/proto/waCommon"
+	"go.mau.fi/whatsmeow/proto/waE2E"
+	"go.mau.fi/whatsmeow/proto/waHistorySync"
+	"go.mau.fi/whatsmeow/proto/waSyncAction"
+	"go.mau.fi/whatsmeow/proto/waWeb"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
 	waLog "go.mau.fi/whatsmeow/util/log"
+	"google.golang.org/protobuf/proto"
 )
 
 // ruleOf is a rule as a consumer writes it, compiled.
@@ -464,4 +473,254 @@ func TestARuleReadWhileItIsWrittenIsNotLeftStale(t *testing.T) {
 	}
 	wg.Wait()
 	storedRevision(t, cold, key)
+}
+
+// judgedHarness is intakeHarness under rule, its WhatsApp a counting fake.
+func judgedHarness(t *testing.T, rule string) (*Manager, *Session, *fakeWire) {
+	t.Helper()
+	m, session, _ := intakeHarness(t)
+	wire := &fakeWire{download: func(whatsmeow.DownloadableMessage) ([]byte, error) { return []byte("jpeg"), nil }}
+	m.wire = func(*Session) waWire { return wire }
+	if rule != "" {
+		if err := m.store.SaveFilter(context.Background(), session.key().String(), ruleOf(t, rule), nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return m, session, wire
+}
+
+// handled feeds the session events, each of which must be reported handled.
+func handled(t *testing.T, m *Manager, session *Session, evts ...any) {
+	t.Helper()
+	for _, evt := range evts {
+		if !m.handleEvent(session, evt) {
+			t.Fatalf("%T was reported unhandled", evt)
+		}
+	}
+}
+
+var (
+	bobJID   = types.NewJID("5491100000002", types.DefaultUserServer)
+	largeJID = types.NewJID("120363000000000060", types.GroupServer)
+)
+
+func imageIn(chat, sender types.JID, id string) *events.Message {
+	evt := messageFrom(sender, id, &waE2E.Message{ImageMessage: &waE2E.ImageMessage{Mimetype: proto.String("image/jpeg")}})
+	evt.Info.Chat, evt.Info.IsGroup = chat, chat.Server == types.GroupServer
+	return evt
+}
+
+// An image in a group the rule refuses (mode all, but too large to pass
+// unwatched) is never downloaded and leaves nothing in the stream, while one in
+// an admitted chat is fetched as before. Catches the judge running after
+// buildContent, which spends the download on what is thrown away, and large
+// groups passing under mode all.
+func TestARefusedChatsImageIsNeverDownloaded(t *testing.T) {
+	m, session, wire := judgedHarness(t, `{"revision": "a", "mode": "all", "watch_only": {"min_members": 50}}`)
+	session.noteGroup(&types.GroupInfo{JID: largeJID, ParticipantCount: 60})
+
+	handled(t, m, session, imageIn(largeJID, anaJID, "G1"))
+	if n := wire.asked("Download"); n != 0 {
+		t.Fatalf("a refused group's image was downloaded %d time(s)", n)
+	}
+	if items := readStream(t, m.stream, session.key().String(), "", 0); len(items) != 0 {
+		t.Fatalf("a refused group's image left %+v", items)
+	}
+
+	handled(t, m, session, imageIn(anaJID, anaJID, "D1"))
+	if n := wire.asked("Download"); n != 1 {
+		t.Errorf("an admitted chat's image was downloaded %d time(s), want 1", n)
+	}
+	if ids := streamIDs(t, m.stream, session.key().String()); len(ids) != 1 || !strings.HasSuffix(ids[0], ".D1") {
+		t.Errorf("the stream holds %v, want D1", ids)
+	}
+}
+
+// chatTraffic is every kind of line a direct chat's traffic is, other than a
+// message: a receipt, typing, an edit, a revoke, a reaction, a view of the chat.
+func chatTraffic(chat types.JID) []any {
+	key := &waCommon.MessageKey{RemoteJID: proto.String(chat.String()), FromMe: proto.Bool(true), ID: proto.String("M0")}
+	return []any{
+		&events.Receipt{MessageSource: types.MessageSource{Chat: chat, Sender: chat}, MessageIDs: []types.MessageID{"M0"},
+			Timestamp: roomAt, Type: types.ReceiptTypeRead},
+		&events.ChatPresence{MessageSource: types.MessageSource{Chat: chat, Sender: chat}, State: types.ChatPresenceComposing},
+		messageFrom(chat, "E1", &waE2E.Message{ProtocolMessage: &waE2E.ProtocolMessage{
+			Type: waE2E.ProtocolMessage_MESSAGE_EDIT.Enum(), Key: key, EditedMessage: &waE2E.Message{Conversation: proto.String("nuevo")}}}),
+		messageFrom(chat, "R1", &waE2E.Message{ProtocolMessage: &waE2E.ProtocolMessage{Type: waE2E.ProtocolMessage_REVOKE.Enum(), Key: key}}),
+		messageFrom(chat, "X1", &waE2E.Message{ReactionMessage: &waE2E.ReactionMessage{Key: key, Text: proto.String("👍")}}),
+		&events.Archive{JID: chat, Timestamp: roomAt, Action: &waSyncAction.ArchiveChatAction{Archived: proto.Bool(true)}},
+	}
+}
+
+// A receipt, typing, an edit, a revoke, a reaction and a view of a chat the rule
+// refuses leave nothing; the same in a watched chat each leave their line.
+// Catches a kind of item the judge was never put in front of.
+func TestEveryKindOfARefusedChatsTrafficLeavesNoItem(t *testing.T) {
+	m, session, _ := judgedHarness(t, `{"revision": "a", "mode": "none", "watch": ["`+anaJID.User+`"]}`)
+	key := session.key().String()
+
+	handled(t, m, session, chatTraffic(bobJID)...)
+	if items := readStream(t, m.stream, key, "", 0); len(items) != 0 {
+		t.Fatalf("a refused chat's traffic left %d item(s): %s", len(items), items[0].Body)
+	}
+	handled(t, m, session, chatTraffic(anaJID)...)
+	if items := readStream(t, m.stream, key, "", 0); len(items) != len(chatTraffic(anaJID)) {
+		t.Errorf("a watched chat's traffic left %d item(s), want %d", len(items), len(chatTraffic(anaJID)))
+	}
+}
+
+// historyOf is a history sync of these chats, each holding one text.
+func historyOf(chats ...types.JID) *waHistorySync.HistorySync {
+	sync := &waHistorySync.HistorySync{SyncType: waHistorySync.HistorySync_RECENT.Enum()}
+	for i, chat := range chats {
+		sync.Conversations = append(sync.Conversations, &waHistorySync.Conversation{
+			ID:   proto.String(chat.String()),
+			Name: proto.String("chat " + chat.User),
+			Messages: []*waHistorySync.HistorySyncMsg{{Message: &waWeb.WebMessageInfo{
+				Key: &waCommon.MessageKey{
+					RemoteJID: proto.String(chat.String()), FromMe: proto.Bool(false),
+					ID: proto.String(fmt.Sprintf("H%d", i+1)),
+				},
+				MessageTimestamp: proto.Uint64(uint64(roomAt.Add(-time.Hour).Unix())),
+				Message:          &waE2E.Message{Conversation: proto.String("antes")},
+			}}},
+			Pinned: proto.Uint32(1),
+		})
+	}
+	return sync
+}
+
+// A history sync is judged a conversation at a time: the admitted one is
+// posted, with its view line, and the refused one leaves neither. Catches
+// history imported whole, past a rule the live traffic obeys.
+func TestARefusedChatsHistoryConversationYieldsNoItem(t *testing.T) {
+	m, session, _ := judgedHarness(t, `{"revision": "a", "mode": "none", "watch": ["`+anaJID.User+`"]}`)
+	if err := m.handleHistorySync(session, &events.HistorySync{Data: historyOf(anaJID, bobJID)}, HistoryAsk{}); err != nil {
+		t.Fatal(err)
+	}
+	var chats []string
+	for _, item := range readStream(t, m.stream, session.key().String(), "", 0) {
+		chats = append(chats, batchChats(item.Body)...)
+	}
+	if len(chats) != 2 || chats[0] != anaJID.User || chats[1] != anaJID.User {
+		t.Errorf("the import posted lines in %v, want Ana's message and view alone", chats)
+	}
+}
+
+// Somebody the account met only in a refused chat is nobody it reads: their
+// picture changing queues no profile read, while one met in a watched group is
+// read again. Catches the contacts feed judged by nothing.
+func TestAPictureChangeOfSomebodyMetOnlyInARefusedChatQueuesNoRead(t *testing.T) {
+	m, session, _ := judgedHarness(t, `{"revision": "a", "mode": "none", "watch": ["`+largeJID.String()+`"]}`)
+	session.noteGroup(&types.GroupInfo{JID: largeJID, ParticipantCount: 3})
+	carol := types.NewJID("5491100000003", types.DefaultUserServer)
+	inGroup := textFrom("G1", "hola")
+	inGroup.Info.Chat, inGroup.Info.Sender, inGroup.Info.IsGroup = largeJID, carol, true
+
+	handled(t, m, session, messageFrom(bobJID, "D1", &waE2E.Message{Conversation: proto.String("hola")}), inGroup,
+		&events.Picture{JID: bobJID, Timestamp: roomAt}, &events.Picture{JID: carol, Timestamp: roomAt})
+	queue := &session.profiles
+	queue.mu.Lock()
+	defer queue.mu.Unlock()
+	var waiting []string
+	for _, person := range queue.waiting {
+		waiting = append(waiting, person.address)
+		if person.address == bobJID.User {
+			t.Errorf("a read of %s is queued (again %v): met only in a refused chat", person.address, person.again)
+		}
+	}
+	if len(waiting) != 2 || waiting[0] != carol.User || waiting[1] != carol.User {
+		t.Errorf("queued %v, want Carol met and Carol again", waiting)
+	}
+}
+
+// A rule kept that does not read holds intake back without counting a try: the
+// message is reported unhandled for as long as it does not read, however often
+// it comes back, and is written once it does. Catches an unreadable rule counted
+// as five failed writes, which lets the message go.
+func TestAnUnreadableRuleStallsIntakeAndNeverDrops(t *testing.T) {
+	m, session, _ := judgedHarness(t, "")
+	key := session.key().String()
+	if _, err := m.store.DB.Exec(`insert into bridge_filters (session, revision, rule, updated_at) values ($1, 'r1', 'not a rule', 0)`, key); err != nil {
+		t.Fatal(err)
+	}
+	for try := 1; try <= INTAKE_TRIES+1; try++ {
+		if m.handleEvent(session, textFrom("M1", "hola")) {
+			t.Fatalf("try %d was reported handled, its rule unread", try)
+		}
+	}
+	var tries int
+	if err := m.store.DB.QueryRow(`select count(*) from bridge_intake_tries`).Scan(&tries); err != nil || tries != 0 {
+		t.Errorf("an unjudged message counted %d tries (%v)", tries, err)
+	}
+	if items := readStream(t, m.stream, key, "", 0); len(items) != 0 {
+		t.Fatalf("an unjudged message left %+v: no gap, no item", items)
+	}
+
+	if err := m.store.SaveFilter(context.Background(), key, ruleOf(t, `{"revision": "r2", "mode": "none", "watch": ["`+anaJID.User+`"]}`), nil); err != nil {
+		t.Fatal(err)
+	}
+	handled(t, m, session, textFrom("M1", "hola"))
+	if ids := streamIDs(t, m.stream, key); len(ids) != 1 || !strings.HasSuffix(ids[0], ".M1") {
+		t.Errorf("once its rule reads the stream holds %v, want M1", ids)
+	}
+}
+
+// A send into a chat the rule refuses is 409 outside_filter and reaches no
+// WhatsApp, in JSON with the header and in plain text without; watched, it goes
+// out; a contact write is no chat's, and passes. Catches a send the stream would
+// never echo back.
+func TestASendIntoARefusedChatIs409AndNothingGoesOut(t *testing.T) {
+	var (
+		mu  sync.Mutex
+		ids []types.MessageID
+	)
+	wire := &fakeWire{}
+	wire.send = sentBy(&ids, &mu)
+	m, session, server, _ := readServer(t, wire)
+	session.Client = newClient(linkedDevice(t, m.store, session.Address, 1), waLog.Noop)
+	ctx, key := context.Background(), session.key().String()
+	path := "/sessions/" + key + "/dispatch"
+	group := "120363000000000001@g.us"
+	rule := func(raw string) {
+		t.Helper()
+		if err := m.store.SaveFilter(ctx, key, ruleOf(t, raw), nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	rule(`{"revision": "a", "mode": "none"}`)
+	resp, data := dispatchCall(t, server, path, "2", "k-1", textTo("hola"))
+	if code, _ := refusalOf(t, data); resp.StatusCode != http.StatusConflict || code != "outside_filter" ||
+		!strings.Contains(string(data), `"sent":false`) {
+		t.Errorf("a send into a refused group: %d %s", resp.StatusCode, data)
+	}
+	read := `{"type": "status", "record": {"conversation_address": "` + group + `", "status": {"typing": "` +
+		time.Now().UTC().Format(time.RFC3339) + `"}}}`
+	if resp, data := dispatchCall(t, server, "/dispatch", "", "", strings.Replace(read, `"record": {`,
+		`"record": {"organization_address": "`+session.Address+`", `, 1)); resp.StatusCode != http.StatusConflict ||
+		!strings.HasSuffix(string(data), "watch it first\n") {
+		t.Errorf("a typing by contract 1: %d %q", resp.StatusCode, data)
+	}
+	contact := `{"type": "contact", "record": {"conversation_address": "5491166660200"}, "contact": {"name": "Ana"}}`
+	if resp, data := dispatchCall(t, server, path, "2", "", contact); resp.StatusCode == http.StatusConflict {
+		t.Errorf("a contact write was refused by the rule: %s", data)
+	}
+	if len(ids) != 0 {
+		t.Fatalf("%d message(s) went out into a refused chat", len(ids))
+	}
+
+	rule(`{"revision": "b", "mode": "none", "watch": ["` + group + `"]}`)
+	if resp, data := dispatchCall(t, server, path, "2", "k-1", textTo("hola")); resp.StatusCode != http.StatusOK {
+		t.Errorf("the same send, its chat watched: %d %s", resp.StatusCode, data)
+	}
+	if err := m.store.ForgetFilter(ctx, key); err != nil {
+		t.Fatal(err)
+	}
+	if resp, data := dispatchCall(t, server, path, "", "", textTo("hola")); resp.StatusCode != http.StatusOK {
+		t.Errorf("a send with no rule: %d %s", resp.StatusCode, data)
+	}
+	if len(ids) != 2 {
+		t.Errorf("%d message(s) went out, want 2", len(ids))
+	}
 }

@@ -371,6 +371,9 @@ func (s *Server) send(w http.ResponseWriter, r *http.Request, session *Session, 
 			apiError(w, r, http.StatusUnprocessableEntity, "refused", "+"+chat.User+" is not on WhatsApp", nil)
 			return
 		}
+		if !s.watchedFirst(w, r, session, written, named) {
+			return
+		}
 		chat = named
 		message, status, err := buildOutgoingMessage(r, s.manager.store, session, chat, req)
 		if err != nil {
@@ -406,8 +409,12 @@ func (s *Server) send(w http.ResponseWriter, r *http.Request, session *Session, 
 	case "status":
 		// A read or typing goes to the user as WhatsApp files them, as the
 		// message did.
+		written := chat
 		if named, known, err := resolveChatBy(r.Context(), session, chat, s.manager.askOnWhatsApp(session)); err == nil && known {
 			chat = named
+		}
+		if !s.watchedFirst(w, r, session, written, chat) {
+			return
 		}
 		// Read receipt and/or typing indicator for an incoming message; the
 		// dispatcher forwards the row when either status key changed
@@ -1403,7 +1410,8 @@ func checkWindow(hours int) error {
 }
 
 // handleSessionUpdate changes what a session asks of the bridge: its window,
-// from now on, the items it already owes included. It answers the session.
+// from now on, the items it already owes included. It answers the session. A
+// locked session's window changes too: it needs no keys.
 func (s *Server) handleSessionUpdate(w http.ResponseWriter, r *http.Request) {
 	contract2Route(r)
 	var req struct {
@@ -1413,7 +1421,7 @@ func (s *Server) handleSessionUpdate(w http.ResponseWriter, r *http.Request) {
 		apiError(w, r, http.StatusBadRequest, "", err.Error(), nil)
 		return
 	}
-	session, ok := s.session(w, r, r.PathValue("session"))
+	session, ok := s.resolve(w, r, r.PathValue("session"))
 	if !ok {
 		return
 	}
