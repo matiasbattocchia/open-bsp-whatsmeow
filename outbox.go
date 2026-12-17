@@ -12,10 +12,10 @@ import (
 	waLog "go.mau.fi/whatsmeow/util/log"
 )
 
-// Outbox is how a batch reaches whatsapp-web-webhook. whatsmeow acks a message
-// to WhatsApp before our handler sees it, so a post that fails is a message no
-// one will ever send again: the batch is written to bridge_outbox first, and the
-// handler returns. A lane per session posts its rows oldest first and deletes
+// Outbox is how a batch reaches whatsapp-web-webhook. WhatsApp is told a message
+// arrived once the handler is done with it (intake.go), and never sends it again
+// after: so the batch is written to bridge_outbox first, the handler returns, and
+// the post is the outbox's. A lane per session posts its rows oldest first and deletes
 // each one the receiver took or refused for good; anything that may clear on its
 // own is posted again on DELIVERY_BACKOFF. The rows live in the session store,
 // so a restart resumes where the last process stopped.
@@ -104,11 +104,12 @@ func (o *Outbox) Start(ctx context.Context) error {
 }
 
 // Deliver queues batch for session's receiver and returns once it is durable, the
-// batch stamped with the session it is of. A store that refuses the write gets the
-// batch posted right here instead — on the event loop, with no retry, but still
-// sent. A pull session's batch goes to its stream: its consumer reads it there, and
-// nobody is posted to. A row is kept under the session's key, and its lane is the
-// session's.
+// batch stamped with the session it is of. A pull session's batch goes to its
+// stream: its consumer reads it there, and nobody is posted to. A push session's
+// is kept under the session's key, and its lane is the session's; a store that
+// refuses the write gets the batch posted right here instead, on the event loop
+// with no retry. An error is the batch neither kept nor sent: the message it came
+// from is left for WhatsApp to send again (intake.go).
 func (o *Outbox) Deliver(session *Session, batch WebhookBatch) error {
 	key := session.key().String()
 	batch.Session = key
@@ -130,6 +131,26 @@ func (o *Outbox) Deliver(session *Session, batch WebhookBatch) error {
 		return o.openbsp.at(session.WebhookURL).postJSON(webhookPath, payload)
 	}
 
+	o.wake(key)
+	return nil
+}
+
+// QueueWord queues a word that must reach session's receiver as surely as its
+// batches do (a gap): posted where every session event goes, retried, and owed
+// for the session's window like a batch.
+func (o *Outbox) QueueWord(session *Session, word SessionEvent) error {
+	key := session.key().String()
+	payload, err := json.Marshal(word)
+	if err != nil {
+		return err
+	}
+	if _, err := o.db.Exec(`
+		insert into bridge_outbox (address, webhook_url, kind, payload, queued_at)
+		values ($1, $2, $3, $4, $5)`,
+		key, session.WebhookURL, itemEvent, string(payload), time.Now().UnixMilli(),
+	); err != nil {
+		return err
+	}
 	o.wake(key)
 	return nil
 }

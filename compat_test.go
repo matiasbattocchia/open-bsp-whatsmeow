@@ -327,3 +327,62 @@ func TestAV030SessionKeepsTheTwelveHourWindow(t *testing.T) {
 		t.Errorf("the session by number: %s", data)
 	}
 }
+
+// S4: what a contract 1 consumer hears of a pairing's history is what it heard
+// from v0.3.0, now imported from a sync kept before its message was acknowledged:
+// OpenBSP is posted the messages as a history batch, read, at its webhook, and
+// Sonar's pairing with no_history hears none of them.
+func TestAV030ConsumersHearAPairingsHistoryAsBefore(t *testing.T) {
+	var (
+		mu    sync.Mutex
+		heard []string
+	)
+	receiver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		heard = append(heard, r.URL.Path+" "+string(body))
+		mu.Unlock()
+	}))
+	defer receiver.Close()
+
+	m, _ := pullHarness(t)
+	device := linkedDevice(t, m.store, ownNumber, 1)
+	mapping := SessionMapping{DeviceJID: device.ID.String(), OrganizationID: "org-1", Address: ownNumber, WebhookURL: receiver.URL}
+	if err := m.store.SaveMapping(context.Background(), mapping); err != nil {
+		t.Fatal(err)
+	}
+	openbsp := m.register(device, &mapping)
+	if !m.handleEvent(openbsp, historySyncEvent(t, "HS1", roomAt.Add(-time.Hour))) {
+		t.Fatal("the history sync was reported unhandled")
+	}
+	awaitImport(t, m.store)
+	var posts []string
+	for deadline := time.Now().Add(5 * time.Second); len(posts) == 0 && time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+		mu.Lock()
+		posts = append([]string(nil), heard...)
+		mu.Unlock()
+	}
+	if len(posts) != 1 {
+		t.Fatalf("OpenBSP heard %q, want the history batch", posts)
+	}
+	path, body, _ := strings.Cut(posts[0], " ")
+	var batch WebhookBatch
+	if _ = json.Unmarshal([]byte(body), &batch); path != "/whatsapp-web-webhook" || !batch.History ||
+		batch.OrganizationAddress != ownNumber || len(batch.Messages) != 1 ||
+		!strings.HasSuffix(batch.Messages[0].ExternalID, ".H1") || batch.Messages[0].Status["read"] == nil {
+		t.Errorf("OpenBSP heard %s", posts[0])
+	}
+
+	sonar, _ := pullHarness(t)
+	device = linkedDevice(t, sonar.store, ownNumber, 1)
+	mapping = SessionMapping{DeviceJID: device.ID.String(), OrganizationID: "acme", Address: ownNumber, Delivery: deliveryPull}
+	session := sonar.register(device, &mapping)
+	session.history = HistoryAsk{None: true}
+	if !sonar.handleEvent(session, historySyncEvent(t, "HS1", roomAt.Add(-time.Hour))) {
+		t.Fatal("the history sync was reported unhandled")
+	}
+	awaitImport(t, sonar.store)
+	if items := readStream(t, sonar.stream, session.key().String(), "", 0); len(items) != 0 {
+		t.Errorf("a pairing with no_history heard %+v", items)
+	}
+}

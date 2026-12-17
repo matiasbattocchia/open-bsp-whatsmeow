@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"sync"
 	"time"
 
@@ -385,10 +386,11 @@ func silences(room WebhookRoom) bool {
 
 // postRoom posts a room's line on the rooms feed, named as the room is named
 // now. A rename keeps the subject it replaces as Was before the new one is
-// noted, so the messages after it carry the name it now has.
-func (m *Manager) postRoom(session *Session, room WebhookRoom) {
+// noted, so the messages after it carry the name it now has. It answers the
+// error of a line not written.
+func (m *Manager) postRoom(session *Session, room WebhookRoom) error {
 	if session.Address == "" {
-		return // still pairing
+		return nil // still pairing
 	}
 	chat, err := types.ParseJID(room.Address)
 	group := err == nil && chat.Server == types.GroupServer
@@ -420,8 +422,9 @@ func (m *Manager) postRoom(session *Session, room WebhookRoom) {
 	}
 	batch := WebhookBatch{OrganizationAddress: session.Address, Rooms: []WebhookRoom{room}}
 	if err := m.outbox.Deliver(session, batch); err != nil {
-		m.log.Errorf("Post room line for %s failed: %v", room.Address, err)
+		return fmt.Errorf("post room line for %s: %w", room.Address, err)
 	}
+	return nil
 }
 
 func (r *roomMemory) ring(id string, call ringing) {

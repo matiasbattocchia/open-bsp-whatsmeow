@@ -60,10 +60,14 @@ type Session struct {
 
 	// The offline queue being drained, if one is: WhatsApp announces how much it missed
 	// (OfflineSyncPreview), sends it, and says when it is done (OfflineSyncCompleted).
-	// Messages arriving between those two are one arrival, held here and posted together.
-	offlineMu   sync.Mutex
-	offlineHeld []WebhookMessage
-	draining    bool
+	// Messages arriving between those two are one arrival, held in bridge_held and
+	// posted together (intake.go).
+	offlineMu sync.Mutex
+	draining  bool
+
+	// The history syncs kept for import are being imported, and are to be looked
+	// at again before the importer stops (intake.go).
+	importing, importAgain atomic.Bool
 
 	// A group's subject, kept once GetGroupInfo answers, so every later
 	// message can carry conversation_name without another round-trip.
@@ -250,6 +254,13 @@ func (s *Session) markGroupSent(address string) bool {
 	return true
 }
 
+// forgetGroupSent takes back markGroupSent, for a metadata post that failed.
+func (s *Session) forgetGroupSent(address string) {
+	s.groupsMu.Lock()
+	defer s.groupsMu.Unlock()
+	delete(s.groupsSent, address)
+}
+
 // noteGroupName records a group's subject; groupName reports it, "" when this
 // process has never fetched it.
 func (s *Session) noteGroupName(address, name string) {
@@ -292,6 +303,9 @@ type Manager struct {
 	// How a pending pairing reaches WhatsApp and answers its first state, nil
 	// dialPairing: the session's own client.
 	dial func(ctx context.Context, pending *PendingSession, phoneNumber string) (*PairingState, error)
+
+	// The messages not written yet, owed another try (intake.go).
+	tries intakeTries
 }
 
 func NewManager(st *Store, openbsp *OpenBSP, log waLog.Logger) *Manager {
@@ -313,14 +327,18 @@ func randomID() string {
 }
 
 // Start resumes the outbox, then connects every device already present in the
-// session store — what an earlier process still owes goes out before anything new.
-// The streams need no resuming: their consumers read them, and a restart only
-// drops what is past its window.
+// session store — what an earlier process still owes goes out before anything new,
+// the offline queue it held mid-drain included. The streams need no resuming: their
+// consumers read them, and a restart only drops what is past its window. The history
+// syncs it kept are imported once each session connects.
 func (m *Manager) Start(ctx context.Context) error {
 	if err := m.outbox.Start(ctx); err != nil {
 		return fmt.Errorf("resume outbox: %w", err)
 	}
 	m.stream.Start()
+	if err := m.loadIntakeTries(ctx); err != nil {
+		return fmt.Errorf("load intake tries: %w", err)
+	}
 
 	devices, err := m.store.Container.GetAllDevices(ctx)
 	if err != nil {
@@ -346,6 +364,9 @@ func (m *Manager) Start(ctx context.Context) error {
 		}
 
 		session := m.register(device, mapping)
+		if err := m.flushOffline(session); err != nil {
+			m.log.Errorf("Release the queue held for %s failed: %v", session.key(), err)
+		}
 		if err := session.Client.Connect(); err != nil {
 			m.log.Errorf("Connect %s failed: %v", mapping.Address, err)
 		}
@@ -365,34 +386,10 @@ const (
 )
 
 // beginDrain opens the hold: what follows is the queue WhatsApp kept while we were away.
-func (s *Session) beginDrain(expected int) {
+func (s *Session) beginDrain() {
 	s.offlineMu.Lock()
 	defer s.offlineMu.Unlock()
 	s.draining = true
-	s.offlineHeld = make([]WebhookMessage, 0, expected)
-}
-
-// holdOffline keeps a queued batch's messages back, answering whether it took them. Only
-// messages are held: a receipt or an edit from the queue names a row the same batch
-// carries, and both are merges — order between them is the consumer's to settle, not ours.
-func (s *Session) holdOffline(batch WebhookBatch) bool {
-	s.offlineMu.Lock()
-	defer s.offlineMu.Unlock()
-	if !s.draining {
-		return false
-	}
-	s.offlineHeld = append(s.offlineHeld, batch.Messages...)
-	return true
-}
-
-// endDrain closes the hold and hands back everything it kept, in arrival order.
-func (s *Session) endDrain() []WebhookMessage {
-	s.offlineMu.Lock()
-	defer s.offlineMu.Unlock()
-	s.draining = false
-	held := s.offlineHeld
-	s.offlineHeld = nil
-	return held
 }
 
 // hostSlept answers whether the wall clock ran further between two ticks than the tick
@@ -502,9 +499,14 @@ func (m *Manager) watchForResume() {
 
 // newClient is a session's whatsmeow client. A message that does not decrypt is
 // asked of the account's own phone too, whose copy arrives as the message itself.
+// A decrypted message waits in whatsmeow's buffer until the handler reports it
+// written (intake.go), and a history sync's blob is fetched by the bridge, from
+// the notification it kept.
 func newClient(device *store.Device, log waLog.Logger) *whatsmeow.Client {
 	client := whatsmeow.NewClient(device, log)
 	client.AutomaticMessageRerequestFromPhone = true
+	client.EnableDecryptedEventBuffer = true
+	client.ManualHistorySyncDownload = true
 	return client
 }
 
@@ -521,7 +523,7 @@ func (m *Manager) register(device *store.Device, mapping *SessionMapping) *Sessi
 		receiver:       m.receiverFor(mapping.Delivery, mapping.WebhookURL),
 	}
 	session.windowHours.Store(int32(mapping.WindowHours))
-	client.AddEventHandler(func(evt any) { m.handleEvent(session, evt) })
+	client.AddEventHandlerWithSuccessStatus(func(evt any) bool { return m.handleEvent(session, evt) })
 
 	m.mu.Lock()
 	m.sessions[session.key()] = session
@@ -699,7 +701,7 @@ func (m *Manager) CreateSession(
 		createdAt: time.Now(),
 	}
 	session.Pending = pending
-	session.Client.AddEventHandler(func(evt any) { m.handleEvent(session, evt) })
+	session.Client.AddEventHandlerWithSuccessStatus(func(evt any) bool { return m.handleEvent(session, evt) })
 
 	m.mu.Lock()
 	// Opportunistically drop long-expired pairings so the map doesn't grow.

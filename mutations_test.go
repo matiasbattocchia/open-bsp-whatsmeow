@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"net/http"
 	"testing"
 	"time"
@@ -285,29 +286,40 @@ func TestRedialWait(t *testing.T) {
 // and in order, and nothing held once it has been handed over. Posted message by message
 // instead, a backlog reads to the consumer as a conversation happening now.
 func TestOfflineQueueIsHeldAndHandedBackWhole(t *testing.T) {
-	s := &Session{Address: "5491100000000"}
+	m, s := pullHarness(t)
 	one := WebhookBatch{Messages: []WebhookMessage{{ExternalID: "a"}}}
 
 	// with no drain open, a batch is the caller's to post
-	if s.holdOffline(one) {
-		t.Fatalf("a live message must not be held")
+	if held, err := m.holdOffline(s, one); held || err != nil {
+		t.Fatalf("a live message must not be held (%v)", err)
 	}
 
-	s.beginDrain(3)
+	s.beginDrain()
 	for _, id := range []string{"a", "b", "c"} {
-		if !s.holdOffline(WebhookBatch{Messages: []WebhookMessage{{ExternalID: id}}}) {
-			t.Fatalf("a queued message must be held")
+		if held, err := m.holdOffline(s, WebhookBatch{Messages: []WebhookMessage{{ExternalID: id}}}); !held || err != nil {
+			t.Fatalf("a queued message must be held (%v)", err)
 		}
 	}
-
-	held := s.endDrain()
-	if len(held) != 3 || held[0].ExternalID != "a" || held[2].ExternalID != "c" {
-		t.Fatalf("the queue must come back whole and in order, got %+v", held)
+	if early := readStream(t, m.stream, s.key().String(), "", 0); len(early) != 0 {
+		t.Fatalf("held messages reached the consumer before the drain ended: %+v", early)
 	}
-	if again := s.endDrain(); len(again) != 0 {
+
+	if err := m.flushOffline(s); err != nil {
+		t.Fatal(err)
+	}
+	items := readStream(t, m.stream, s.key().String(), "", 0)
+	var batch WebhookBatch
+	if len(items) != 1 || json.Unmarshal(items[0].Body, &batch) != nil || len(batch.Messages) != 3 ||
+		batch.Messages[0].ExternalID != "a" || batch.Messages[2].ExternalID != "c" {
+		t.Fatalf("the queue must come back whole and in order, as one batch: %+v", items)
+	}
+	if err := m.flushOffline(s); err != nil {
+		t.Fatal(err)
+	}
+	if again := readStream(t, m.stream, s.key().String(), "", 0); len(again) != 1 {
 		t.Fatalf("a drained queue holds nothing, got %+v", again)
 	}
-	if s.holdOffline(one) {
+	if held, _ := m.holdOffline(s, one); held {
 		t.Fatalf("the drain is closed — live messages post again")
 	}
 }

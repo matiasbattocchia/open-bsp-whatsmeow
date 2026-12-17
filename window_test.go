@@ -12,6 +12,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	waLog "go.mau.fi/whatsmeow/util/log"
 )
 
 // mapWindow keeps owner's session of number mapped, as its pairing leaves it,
@@ -113,7 +115,10 @@ func TestEachSessionKeepsItsItemsForItsOwnWindow(t *testing.T) {
 // again instead. Catches the outbox dropping a batch with only a log line, and
 // its global cutoff.
 func TestAPushSessionsReceiverHearsTheGap(t *testing.T) {
-	o, st := testOutbox(t)
+	// The ladder as it ships: lanes other tests left behind read it, so it is
+	// not this test's to change. The 72-hour batch waits its first rung, a second.
+	st := openStore(t, filepath.Join(t.TempDir(), "bridge.db"))
+	o := NewOutbox(st.DB, NewOpenBSP(&Config{BridgeToken: "t"}), waLog.Noop)
 	var (
 		mu    sync.Mutex
 		posts []string

@@ -17,8 +17,10 @@ import (
 //
 // The phone hears the ask once, in the props the device registers with, and
 // sends what it sends to every new device besides: the history handler posts
-// only what was asked. The ask is the session's for the process's life; a
-// session a restart brings back posts whatever history still comes.
+// only what was asked. The ask is the session's for the process's life, and
+// kept with each sync that arrives under it (keepHistorySync), so a restart
+// imports that sync as asked; a session a restart brings back posts whatever
+// history comes to it after.
 type HistoryAsk struct {
 	// None: no history. The phone is told no full sync is needed, and nothing
 	// of what it sends is posted, its contact names included.

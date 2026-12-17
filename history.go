@@ -23,18 +23,20 @@ const historyBatchSize = 200
 // fan-out for months-old messages. Media bytes are not imported (old media
 // is frequently gone from the CDN) — FileParts keep their metadata but no
 // URI, which the UI renders as an unavailable attachment. What is posted is
-// what the pairing asked for (session.history): nothing when it asked for
-// none, and no message older than the start it named.
-func (m *Manager) handleHistorySync(session *Session, evt *events.HistorySync) {
+// what the pairing asked for (ask, kept with the sync: keepHistorySync): nothing
+// when it asked for none, and no message older than the start it named. It
+// stops at the first batch not written and answers its error: the sync is kept,
+// and imported again.
+func (m *Manager) handleHistorySync(session *Session, evt *events.HistorySync, ask HistoryAsk) error {
 	if session.Address == "" {
-		return
+		return nil
 	}
 
 	syncType := evt.Data.GetSyncType().String()
-	if session.history.None {
+	if ask.None {
 		m.log.Infof("History sync (%s) for %s: none asked, %d conversations left",
 			syncType, session.Address, len(evt.Data.GetConversations()))
-		return
+		return nil
 	}
 	m.log.Infof("History sync (%s) for %s: %d conversations, %d pushnames",
 		syncType, session.Address,
@@ -55,20 +57,21 @@ func (m *Manager) handleHistorySync(session *Session, evt *events.HistorySync) {
 		}
 		if len(batch.Contacts) > 0 {
 			if err := m.outbox.Deliver(session, batch); err != nil {
-				m.log.Errorf("Post history pushnames failed: %v", err)
+				return fmt.Errorf("post history pushnames: %w", err)
 			}
 		}
 	}
 
 	pending := WebhookBatch{OrganizationAddress: session.Address, History: true}
-	flush := func() {
+	flush := func() error {
 		if len(pending.Messages) == 0 && len(pending.Rooms) == 0 {
-			return
+			return nil
 		}
 		if err := m.outbox.Deliver(session, pending); err != nil {
-			m.log.Errorf("Post history batch failed: %v", err)
+			return fmt.Errorf("post history batch: %w", err)
 		}
 		pending = WebhookBatch{OrganizationAddress: session.Address, History: true}
+		return nil
 	}
 
 	// The groups' facts ride every imported message as they ride live ones,
@@ -95,7 +98,7 @@ func (m *Manager) handleHistorySync(session *Session, evt *events.HistorySync) {
 			webMsg := historyMsg.GetMessage()
 			stubs.note(chat, webMsg)
 			parsed, err := session.Client.ParseWebMessage(chat, webMsg)
-			if err != nil || !session.history.posts(parsed.Info.Timestamp) {
+			if err != nil || !ask.posts(parsed.Info.Timestamp) {
 				skipped++
 				continue
 			}
@@ -193,7 +196,9 @@ func (m *Manager) handleHistorySync(session *Session, evt *events.HistorySync) {
 			meetAuthor(m, session, parsed.Info)
 			imported++
 			if len(pending.Messages) >= historyBatchSize {
-				flush()
+				if err := flush(); err != nil {
+					return err
+				}
 			}
 		}
 
@@ -217,11 +222,14 @@ func (m *Manager) handleHistorySync(session *Session, evt *events.HistorySync) {
 			pending.Rooms = append(pending.Rooms, view)
 		}
 	}
-	flush()
+	if err := flush(); err != nil {
+		return err
+	}
 
 	m.log.Infof("History sync (%s) for %s done: %d imported, %d skipped",
 		syncType, session.Address, imported, skipped)
 	stubs.log(m.log, session.Address)
+	return nil
 }
 
 // STUB_SAMPLES is how many of one kind of system line the import log shows.

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"time"
 
 	"go.mau.fi/whatsmeow"
@@ -123,8 +124,8 @@ func (m *Manager) pollVote(session *Session, evt *events.Message, update *waE2E.
 
 // addPollOption keeps an option somebody added to a poll, so a vote that picks it
 // reads; the consumer hears of it in the next vote's tally, which lists it. key
-// is the poll's, in the adder's frame.
-func (m *Manager) addPollOption(session *Session, evt *events.Message, key *waCommon.MessageKey, option string) {
+// is the poll's, in the adder's frame. It answers the error of an option not kept.
+func (m *Manager) addPollOption(session *Session, evt *events.Message, key *waCommon.MessageKey, option string) error {
 	pollID := externalID(
 		session.Address, chatSegment(session, evt.Info.MessageSource),
 		keySender(
@@ -136,12 +137,13 @@ func (m *Manager) addPollOption(session *Session, evt *events.Message, key *waCo
 	added, err := m.store.AddPollOption(context.Background(), pollID, option)
 	switch {
 	case err != nil:
-		m.log.Errorf("Add option to poll %s failed: %v", pollID, err)
+		return fmt.Errorf("add option to poll %s: %w", pollID, err)
 	case !added:
 		m.log.Warnf("Option %q is for poll %s, which the bridge never saw", option, pollID)
 	default:
 		m.log.Infof("Poll %s gained option %q", pollID, option)
 	}
+	return nil
 }
 
 // selectedOptions names the options a vote's hashes stand for, in the poll's order,

@@ -205,6 +205,40 @@ func finishOpen(ctx context.Context, db *sql.DB, dialect string, log waLog.Logge
 		}
 	}
 
+	// What intake keeps before it tells WhatsApp a message arrived (intake.go): the
+	// offline queue held while it drains, the history syncs still to import, and
+	// the tries of a message not written yet.
+	for _, statement := range []string{
+		`create table if not exists bridge_held (
+			id        ` + identity + `,
+			address   text not null,
+			payload   text not null,
+			queued_at bigint not null
+		)`,
+		`create index if not exists bridge_held_address on bridge_held (address, id)`,
+		`create table if not exists bridge_history_pending (
+			id           ` + identity + `,
+			address      text not null,
+			notification ` + bytes + ` not null,
+			no_history   integer not null default 0,
+			since        bigint not null default 0,
+			tries        integer not null default 0,
+			queued_at    bigint not null
+		)`,
+		`create index if not exists bridge_history_pending_address on bridge_history_pending (address, id)`,
+		`create table if not exists bridge_intake_tries (
+			address    text not null,
+			message_id text not null,
+			tries      integer not null,
+			at         bigint not null,
+			primary key (address, message_id)
+		)`,
+	} {
+		if _, err := db.ExecContext(ctx, statement); err != nil {
+			return nil, fmt.Errorf("create intake tables: %w", err)
+		}
+	}
+
 	// Every poll seen, by its external id: a vote names its choices only by their
 	// SHA-256, so reading one back needs the names the poll hashed.
 	if _, err := db.ExecContext(ctx, `
@@ -433,7 +467,9 @@ func windowHoursOr(hours int) time.Duration {
 }
 
 // ForgetAccount drops what the bridge keeps for a session whose device is gone:
-// its mapping and the profiles it read, and, once no session of the number is
+// its mapping, the profiles it read, the history syncs it had yet to import and
+// the tries of messages it had yet to write (a device that is gone is sent
+// neither again), and, once no session of the number is
 // left, the polls and choices the account's messages carried and the votes on its
 // polls. OpenBSP holds the history, so a new pairing of the number starts with
 // none of it. A poll, a choice or a vote is keyed by an external id, which opens
@@ -451,6 +487,8 @@ func (s *Store) ForgetAccount(ctx context.Context, deviceJID string, key session
 	for _, statement := range []struct{ query, arg string }{
 		{`delete from bridge_sessions where device_jid = $1`, deviceJID},
 		{`delete from bridge_profiles where account = $1`, key.String()},
+		{`delete from bridge_history_pending where address = $1`, key.String()},
+		{`delete from bridge_intake_tries where address = $1`, key.String()},
 	} {
 		if _, err := tx.ExecContext(ctx, statement.query, statement.arg); err != nil {
 			return err

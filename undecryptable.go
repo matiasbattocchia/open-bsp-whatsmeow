@@ -58,7 +58,10 @@ func (m *Manager) handleUndecryptable(session *Session, evt *events.Undecryptabl
 
 // postPlaceholder posts the row of a message the bridge holds nothing of.
 func (m *Manager) postPlaceholder(session *Session, info types.MessageInfo, kind string) {
-	m.postMessage(session, &events.Message{Info: info, Message: &waE2E.Message{}}, unsupportedPart(kind), nil)
+	if err := m.postMessage(session, &events.Message{Info: info, Message: &waE2E.Message{}}, unsupportedPart(kind), nil); err != nil {
+		m.log.Errorf("Post the placeholder of %s failed: %v", info.ID, err)
+		return
+	}
 	session.notePlaceholder(info.ID, time.Now())
 }
 

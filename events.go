@@ -16,14 +16,16 @@ import (
 	"google.golang.org/protobuf/reflect/protoreflect"
 )
 
-// handleEvent translates whatsmeow's typed events into connector-webhook
-// batches. The bridge deliberately posts EVERYTHING, including its own sends
-// echoed back (IsFromMe): the webhook upserts on external_id, so bridge-sent
-// messages dedupe against the row the dispatcher committed, and phone-sent
-// messages land as outgoing rows — the smb_message_echoes equivalent.
-func (m *Manager) handleEvent(session *Session, evt any) {
+// handle translates whatsmeow's typed events into connector-webhook batches. The
+// bridge deliberately posts EVERYTHING, including its own sends echoed back
+// (IsFromMe): the webhook upserts on external_id, so bridge-sent messages dedupe
+// against the row the dispatcher committed, and phone-sent messages land as
+// outgoing rows — the smb_message_echoes equivalent. It answers the error of the
+// write that failed, nil once every one it made is durable: a message is reported
+// handled only then (handleEvent, intake.go).
+func (m *Manager) handle(session *Session, evt any) error {
 	if session.retired.Load() {
-		return // its number was paired again: the new session speaks for the account
+		return nil // its number was paired again: the new session speaks for the account
 	}
 	switch v := evt.(type) {
 	case *events.PairSuccess:
@@ -40,6 +42,7 @@ func (m *Manager) handleEvent(session *Session, evt any) {
 		}
 		if session.Address != "" {
 			m.watchOwnProfile(session)
+			m.importHistory(session)
 		}
 
 	case *events.Disconnected:
@@ -48,7 +51,7 @@ func (m *Manager) handleEvent(session *Session, evt any) {
 		// `disconnected` is always answered by a `connected`.
 		if session.Address != "" {
 			m.postLinkState(session, "disconnected")
-			return
+			return nil
 		}
 		// A pairing socket that drops is DEAD, not slow: WhatsApp ends the
 		// stream ~3 minutes after issuing a phone code, and the code dies with
@@ -62,6 +65,10 @@ func (m *Manager) handleEvent(session *Session, evt any) {
 
 	case *events.LoggedOut:
 		m.log.Warnf("Session %s logged out (reason %d)", session.Address, v.Reason)
+		// what it held of a queue still draining is owed, before the word that ends it
+		if err := m.flushOffline(session); err != nil {
+			m.log.Errorf("Release the queue held for %s failed: %v", session.key(), err)
+		}
 		if err := session.receiver.PostSessionEvent(
 			session.word("logged_out", map[string]any{"reason": int(v.Reason)}),
 		); err != nil {
@@ -117,34 +124,34 @@ func (m *Manager) handleEvent(session *Session, evt any) {
 	case *events.OfflineSyncPreview:
 		if v.Messages > 0 {
 			m.log.Infof("Draining %d queued message(s) for %s", v.Messages, session.Address)
-			session.beginDrain(v.Messages)
+			session.beginDrain()
 			// The queue must never strand the backlog: if the server stops mid-drain, or
 			// never says it finished, what is held still has to reach the consumer.
 			go m.drainDeadline(session, v.Messages)
 		}
 
 	case *events.OfflineSyncCompleted:
-		m.flushOffline(session)
+		return m.flushOffline(session)
 
 	case *events.Message:
-		m.handleMessage(session, v)
+		return m.handleMessage(session, v)
 
 	case *events.Receipt:
-		m.handleReceipt(session, v)
+		return m.handleReceipt(session, v)
 
 	case *events.ChatPresence:
-		m.handleChatPresence(session, v)
+		return m.handleChatPresence(session, v)
 
 	case *events.GroupInfo:
 		// whatever moved, the group's facts are read afresh by its next line
 		session.forgetGroup(v.JID.ToNonAD().String())
 		if change, ok := groupChange(session, v); ok {
-			m.postRoom(session, change)
+			return m.postRoom(session, change)
 		}
 
 	case *events.JoinedGroup:
 		session.forgetGroup(v.JID.ToNonAD().String())
-		m.postRoom(session, joinedGroup(session, v))
+		return m.postRoom(session, joinedGroup(session, v))
 
 	case *events.NewsletterJoin:
 		session.noteChannel(v.ID.ToNonAD().String(), &v.NewsletterMetadata)
@@ -153,10 +160,10 @@ func (m *Manager) handleEvent(session *Session, evt any) {
 		session.forgetChannel(v.ID.ToNonAD().String())
 
 	case *events.Picture:
-		if change, ok := pictureChange(session, v); ok {
-			m.postRoom(session, change)
-		}
 		m.profileChanged(session, v.JID)
+		if change, ok := pictureChange(session, v); ok {
+			return m.postRoom(session, change)
+		}
 
 	case *events.UserAbout:
 		m.profileChanged(session, v.JID)
@@ -164,7 +171,7 @@ func (m *Manager) handleEvent(session *Session, evt any) {
 	case *events.Archive, *events.Mute, *events.Pin, *events.MarkChatAsRead,
 		*events.ClearChat, *events.DeleteChat, *events.LabelAssociationChat, *events.Star:
 		if change, ok := viewChange(session, v); ok {
-			m.postRoom(session, change)
+			return m.postRoom(session, change)
 		}
 
 	case *events.LabelEdit:
@@ -174,10 +181,14 @@ func (m *Manager) handleEvent(session *Session, evt any) {
 		// the bare mutation, which every typed one above also arrives as: only the
 		// lock and the favorites have nothing else to arrive as
 		if change, ok := viewChange(session, v); ok {
-			m.postRoom(session, change)
+			if err := m.postRoom(session, change); err != nil {
+				return err
+			}
 		}
 		for _, change := range favoriteChanges(session, v) {
-			m.postRoom(session, change)
+			if err := m.postRoom(session, change); err != nil {
+				return err
+			}
 		}
 
 	case *events.Blocklist:
@@ -185,20 +196,18 @@ func (m *Manager) handleEvent(session *Session, evt any) {
 			m.log.Warnf("Blocklist for %s changed without saying how — no line", session.Address)
 		}
 		for _, change := range blockChanges(session, v) {
-			m.postRoom(session, change)
+			if err := m.postRoom(session, change); err != nil {
+				return err
+			}
 		}
 
 	case *events.CallOffer, *events.CallAccept, *events.CallTerminate,
 		*events.CallReject, *events.CallOfferNotice:
 		if change, ok := callChange(session, v); ok {
-			m.postRoom(session, change)
+			return m.postRoom(session, change)
 		}
-
-	case *events.HistorySync:
-		// Runs in its own goroutine: a sync can carry thousands of messages
-		// and must not block the event loop.
-		go m.handleHistorySync(session, v)
 	}
+	return nil
 }
 
 // meetAuthor is the account meeting whoever it exchanged a message with: the
@@ -850,20 +859,6 @@ func editBody(session *Session, edited *waE2E.Message) (body string, mentions []
 // the consumer from hearing what did arrive, so the hold gives up after this and posts.
 const DRAIN_GRACE = 90 * time.Second
 
-// flushOffline posts everything the hold kept, as one batch: the whole queue is one
-// arrival. A drain that held nothing posts nothing — the consumer stays asleep.
-func (m *Manager) flushOffline(session *Session) {
-	held := session.endDrain()
-	if len(held) == 0 {
-		return
-	}
-	m.log.Infof("Queue drained for %s — posting %d message(s) as one", session.Address, len(held))
-	batch := WebhookBatch{OrganizationAddress: session.Address, Messages: held}
-	if err := m.outbox.Deliver(session, batch); err != nil {
-		m.log.Errorf("Post drained queue for %s failed: %v", session.Address, err)
-	}
-}
-
 // drainDeadline is the hold's backstop — see DRAIN_GRACE.
 func (m *Manager) drainDeadline(session *Session, expected int) {
 	time.Sleep(DRAIN_GRACE)
@@ -875,7 +870,7 @@ func (m *Manager) drainDeadline(session *Session, expected int) {
 	}
 	m.log.Warnf("Queue for %s never finished (%d announced) — posting what arrived",
 		session.Address, expected)
-	m.flushOffline(session)
+	_ = m.flushOffline(session)
 }
 
 // fieldsOf names the fields a message carries, values omitted — enough to say what a
@@ -933,7 +928,7 @@ func (m *Manager) editFor(
 // unsupported row pointing at the message it changes.
 func (m *Manager) handleSecretEncrypted(
 	session *Session, evt *events.Message, enc *waE2E.SecretEncryptedMessage,
-) {
+) error {
 	key := enc.GetTargetMessageKey()
 	switch enc.GetSecretEncType() {
 	case waE2E.SecretEncryptedMessage_MESSAGE_EDIT:
@@ -941,30 +936,25 @@ func (m *Manager) handleSecretEncrypted(
 		opened, err := session.Client.DecryptSecretEncryptedMessage(context.Background(), evt)
 		if err != nil {
 			m.log.Errorf("Decrypt option added to a poll %s failed: %v", evt.Info.ID, err)
-			return
+			return nil
 		}
 		if add := opened.GetPollAddOptionMessage(); add != nil {
 			if add.GetPollCreationMessageKey().GetID() != "" {
 				key = add.GetPollCreationMessageKey()
 			}
-			m.addPollOption(session, evt, key, add.GetAddOption().GetOptionName())
-			return
+			return m.addPollOption(session, evt, key, add.GetAddOption().GetOptionName())
 		}
-		m.postUnreadChange(session, evt, key, "secretEncrypted")
-		return
+		return m.postUnreadChange(session, evt, key, "secretEncrypted")
 	case waE2E.SecretEncryptedMessage_EVENT_EDIT, waE2E.SecretEncryptedMessage_POLL_EDIT:
-		m.postUnreadChange(session, evt, key, "edit")
-		return
+		return m.postUnreadChange(session, evt, key, "edit")
 	default:
 		m.log.Warnf("Secret-encrypted %s is a %s", evt.Info.ID, enc.GetSecretEncType())
-		m.postUnreadChange(session, evt, key, "secretEncrypted")
-		return
+		return m.postUnreadChange(session, evt, key, "secretEncrypted")
 	}
 	edited, err := session.Client.DecryptSecretEncryptedMessage(context.Background(), evt)
 	if err != nil {
 		m.log.Errorf("Decrypt edit %s failed: %v", evt.Info.ID, err)
-		m.postUnreadChange(session, evt, key, "edit")
-		return
+		return m.postUnreadChange(session, evt, key, "edit")
 	}
 	m.log.Debugf("Decrypted edit envelope on %s", evt.Info.ID)
 
@@ -993,22 +983,21 @@ func (m *Manager) handleSecretEncrypted(
 		senderAddressFor(session, evt.Info.MessageSource),
 	)
 	if edit == nil {
-		m.postUnreadChange(session, evt, key, "edit")
-		return
+		return m.postUnreadChange(session, evt, key, "edit")
 	}
 	batch := WebhookBatch{OrganizationAddress: session.Address, Edits: []WebhookEdit{*edit}}
 	if err := m.outbox.Deliver(session, batch); err != nil {
-		m.log.Errorf("Post edit for %s failed: %v", original, err)
-		return
+		return fmt.Errorf("post edit for %s: %w", original, err)
 	}
 	m.log.Infof("Queued edit of %s (%d mentions)", original, len(edit.Mentions))
+	return nil
 }
 
 // postUnreadChange posts a change to an earlier message that the bridge cannot
 // read as its own row: unsupported, of the kind given, pointing at the message it
 // changes — what the Cloud API does with an edit it cannot deliver. key names that
 // message in the changer's frame.
-func (m *Manager) postUnreadChange(session *Session, evt *events.Message, key *waCommon.MessageKey, kind string) {
+func (m *Manager) postUnreadChange(session *Session, evt *events.Message, key *waCommon.MessageKey, kind string) error {
 	m.log.Warnf("Unreadable %s %s on %s", kind, evt.Info.ID, key.GetID())
 	content := unsupportedPart(kind)
 	content.ReMessageID = externalID(
@@ -1019,7 +1008,7 @@ func (m *Manager) postUnreadChange(session *Session, evt *events.Message, key *w
 		),
 		key.GetID(),
 	)
-	m.postMessage(session, evt, content, nil)
+	return m.postMessage(session, evt, content, nil)
 }
 
 // openReaction reads a reaction sealed under the secret of the message it lands on — the
@@ -1046,9 +1035,14 @@ func (m *Manager) openReaction(
 // edits/revokes arrays (keyed by the ORIGINAL external id, and carrying its chat
 // and sender, so the consumer can keep one that comes before its original), and
 // a direct chat's disappearing timer into its room's line.
-// Other protocol messages (app state, key distribution, ...) are internal
-// noise and ignored.
-func (m *Manager) handleProtocolMessage(session *Session, evt *events.Message, pm *waE2E.ProtocolMessage) {
+// A history sync's notification from the account's own phone is kept for import
+// (keepHistorySync). Other protocol messages (app state, key distribution, ...)
+// are internal noise and ignored.
+func (m *Manager) handleProtocolMessage(session *Session, evt *events.Message, pm *waE2E.ProtocolMessage) error {
+	// whatsmeow reads one only from the account itself, and so does the bridge
+	if notif := pm.GetHistorySyncNotification(); notif != nil && evt.Info.IsFromMe {
+		return m.keepHistorySync(session, notif)
+	}
 	batch := WebhookBatch{OrganizationAddress: session.Address}
 	key := pm.GetKey()
 	// the edit/revoke's OWN identity: the carrier protocol message, addressed like any
@@ -1080,28 +1074,28 @@ func (m *Manager) handleProtocolMessage(session *Session, evt *events.Message, p
 	case waE2E.ProtocolMessage_MESSAGE_EDIT:
 		edit := m.editFor(session, evt, pm.GetEditedMessage(), ownID, original, conversation, sender)
 		if edit == nil {
-			m.postUnreadChange(session, evt, key, "edit")
-			return
+			return m.postUnreadChange(session, evt, key, "edit")
 		}
 		batch.Edits = append(batch.Edits, *edit)
 	case waE2E.ProtocolMessage_EPHEMERAL_SETTING:
 		if change, ok := disappearingChange(session, evt, pm); ok {
-			m.postRoom(session, change)
+			return m.postRoom(session, change)
 		}
-		return
+		return nil
 	default:
 		m.log.Debugf("Protocol message %s (%s) has no content of its own", evt.Info.ID, pm.GetType())
-		return
+		return nil
 	}
 
 	if err := m.outbox.Deliver(session, batch); err != nil {
-		m.log.Errorf("Post edit/revoke for %s failed: %v", original, err)
+		return fmt.Errorf("post edit/revoke for %s: %w", original, err)
 	}
+	return nil
 }
 
-func (m *Manager) handleMessage(session *Session, evt *events.Message) {
+func (m *Manager) handleMessage(session *Session, evt *events.Message) error {
 	if session.Address == "" {
-		return // still pairing
+		return nil // still pairing
 	}
 	// a message that failed to decrypt has come back: its placeholder is not needed
 	session.decrypted(evt.Info.ID)
@@ -1111,11 +1105,11 @@ func (m *Manager) handleMessage(session *Session, evt *events.Message) {
 	// event loop. A channel's post is the account's when it runs the channel,
 	// and dropped when it only follows it (channels.go).
 	if evt.Info.Chat == types.StatusBroadcastJID {
-		return
+		return nil
 	}
 	if isChannel(evt.Info.Chat) {
 		if evt = m.channelPost(session, evt); evt == nil {
-			return
+			return nil
 		}
 	}
 
@@ -1128,37 +1122,34 @@ func (m *Manager) handleMessage(session *Session, evt *events.Message) {
 	}
 
 	if pm := evt.Message.GetProtocolMessage(); pm != nil {
-		m.handleProtocolMessage(session, evt, pm)
-		return
+		return m.handleProtocolMessage(session, evt, pm)
 	}
 
 	if enc := evt.Message.GetSecretEncryptedMessage(); enc != nil {
-		m.handleSecretEncrypted(session, evt, enc)
-		return
+		return m.handleSecretEncrypted(session, evt, enc)
 	}
 
 	if enc := evt.Message.GetEncReactionMessage(); enc != nil {
 		if evt = m.openReaction(session, evt, enc); evt == nil {
-			return
+			return nil
 		}
 	}
 
 	// A pin changes the chat rather than saying something in it: the room's line.
 	if pin := evt.Message.GetPinInChatMessage(); pin != nil {
 		if room, ok := pinChange(session, evt, pin); ok {
-			m.postRoom(session, room)
+			return m.postRoom(session, room)
 		}
-		return
+		return nil
 	}
 
 	if add := evt.Message.GetPollAddOptionMessage(); add != nil {
-		m.addPollOption(session, evt, add.GetPollCreationMessageKey(), add.GetAddOption().GetOptionName())
-		return
+		return m.addPollOption(session, evt, add.GetPollCreationMessageKey(), add.GetAddOption().GetOptionName())
 	}
 
 	if reason := saysNothing(evt.Message); reason != "" {
 		m.log.Debugf("Message %s has no content of its own: %s", evt.Info.ID, reason)
-		return
+		return nil
 	}
 
 	content, mediaErr := m.buildContent(session, evt, true)
@@ -1169,12 +1160,12 @@ func (m *Manager) handleMessage(session *Session, evt *events.Message) {
 		m.log.Warnf("Unreadable message %s (type %s, kind %s)", evt.Info.ID, evt.Info.Type, kind)
 		content = unsupportedPart(kind)
 	}
-	m.postMessage(session, evt, content, mediaErr)
+	return m.postMessage(session, evt, content, mediaErr)
 }
 
 // postMessage posts what a message says as the chat's row: addressed, named and
 // marked as the chat stands, its quote and forward read off the envelope.
-func (m *Manager) postMessage(session *Session, evt *events.Message, content *MessageContent, mediaErr error) {
+func (m *Manager) postMessage(session *Session, evt *events.Message, content *MessageContent, mediaErr error) error {
 	if session.replacesPlaceholder(evt.Info.ID) && len(content.Data) == 0 {
 		// the row holds the undecryptable placeholder's data, and a merge would keep it
 		content.Data = json.RawMessage("null")
@@ -1271,6 +1262,7 @@ func (m *Manager) postMessage(session *Session, evt *events.Message, content *Me
 			Rooms:               []WebhookRoom{{Address: chat.String(), Name: name}},
 		}); err != nil {
 			m.log.Errorf("Post group subject for %s failed: %v", chat, err)
+			session.forgetGroupSent(chat.String()) // sent with the message's replay
 		}
 	}
 
@@ -1298,31 +1290,36 @@ func (m *Manager) postMessage(session *Session, evt *events.Message, content *Me
 	// as a conversation happening now — a wake per message, each turn answering the
 	// backlog as it grows. Held until the sync completes, it is a single batch: one
 	// commit, one wake, one window with all of it.
-	if session.holdOffline(batch) {
-		return
+	if held, err := m.holdOffline(session, batch); held {
+		if err != nil {
+			return fmt.Errorf("hold message %s: %w", message.ExternalID, err)
+		}
+		return nil
 	}
 
 	if err := m.outbox.Deliver(session, batch); err != nil {
-		m.log.Errorf("Post message %s failed: %v", message.ExternalID, err)
+		return fmt.Errorf("post message %s: %w", message.ExternalID, err)
 	}
+	return nil
 }
 
 // handleChatPresence forwards a typing state. Each one is logged: WhatsApp sends
 // chat states only to clients it deems present, and the log is what says which
 // reach a session that never declared itself available.
-func (m *Manager) handleChatPresence(session *Session, evt *events.ChatPresence) {
+func (m *Manager) handleChatPresence(session *Session, evt *events.ChatPresence) error {
 	if session.Address == "" {
-		return
+		return nil
 	}
 	m.log.Infof("Typing %s%s in %s from %s", evt.State, mediaNote(evt.Media), evt.Chat, evt.Sender)
 	typing, ok := typingOf(session, evt, time.Now())
 	if !ok {
-		return
+		return nil
 	}
 	batch := WebhookBatch{OrganizationAddress: session.Address, Typing: []WebhookTyping{typing}}
 	if err := m.outbox.Deliver(session, batch); err != nil {
-		m.log.Errorf("Post typing for %s failed: %v", evt.Chat, err)
+		return fmt.Errorf("post typing for %s: %w", evt.Chat, err)
 	}
+	return nil
 }
 
 func mediaNote(media types.ChatPresenceMedia) string {
@@ -1355,14 +1352,14 @@ func typingOf(session *Session, evt *events.ChatPresence, at time.Time) (Webhook
 	return typing, true
 }
 
-func (m *Manager) handleReceipt(session *Session, evt *events.Receipt) {
+func (m *Manager) handleReceipt(session *Session, evt *events.Receipt) error {
 	if session.Address == "" {
-		return
+		return nil
 	}
 
 	// a channel's followers are anonymous: a receipt there names nobody
 	if evt.Chat == types.StatusBroadcastJID || isChannel(evt.Chat) {
-		return
+		return nil
 	}
 
 	var key string
@@ -1377,7 +1374,7 @@ func (m *Manager) handleReceipt(session *Session, evt *events.Receipt) {
 	default:
 		// the devices' own bookkeeping: retries, the sender's other devices, errors
 		m.log.Debugf("Receipt %s for %v says nothing of the message", evt.Type, evt.MessageIDs)
-		return
+		return nil
 	}
 
 	// The message AUTHOR segment of the external ID. Receipts from others are
@@ -1390,7 +1387,7 @@ func (m *Manager) handleReceipt(session *Session, evt *events.Receipt) {
 	if evt.IsFromMe {
 		if evt.IsGroup {
 			if evt.MessageSender.IsEmpty() {
-				return // unattributable: don't mint IDs no row can match
+				return nil // unattributable: don't mint IDs no row can match
 			}
 			author = canonicalUser(session, evt.MessageSender, types.JID{})
 		} else {
@@ -1421,6 +1418,7 @@ func (m *Manager) handleReceipt(session *Session, evt *events.Receipt) {
 	}
 
 	if err := m.outbox.Deliver(session, batch); err != nil {
-		m.log.Errorf("Post receipts for %s failed: %v", evt.Chat, err)
+		return fmt.Errorf("post receipts for %s: %w", evt.Chat, err)
 	}
+	return nil
 }
