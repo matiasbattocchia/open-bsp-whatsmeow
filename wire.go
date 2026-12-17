@@ -19,8 +19,13 @@ type waWire interface {
 	SendMessage(ctx context.Context, to types.JID, message *waE2E.Message, extra ...whatsmeow.SendRequestExtra) (whatsmeow.SendResponse, error)
 	Download(ctx context.Context, msg whatsmeow.DownloadableMessage) ([]byte, error)
 
-	// the account's groups, read whole (groups.go)
+	// the account's groups, read whole (groups.go), and the writes on a group
+	// (chatlist.go)
 	GetJoinedGroups(ctx context.Context) ([]*types.GroupInfo, error)
+	CreateGroup(ctx context.Context, req whatsmeow.ReqCreateGroup) (*types.GroupInfo, error)
+	SetGroupName(ctx context.Context, jid types.JID, name string) error
+	LeaveGroup(ctx context.Context, jid types.JID) error
+	UpdateGroupParticipants(ctx context.Context, jid types.JID, changes []types.JID, action whatsmeow.ParticipantChange) ([]types.GroupParticipant, error)
 }
 
 // hasWire is whether the session has a way to WhatsApp at all: a test's, or a

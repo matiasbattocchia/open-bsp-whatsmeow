@@ -667,7 +667,8 @@ picture's bytes, with `Picture-Id`, or `404 {code: "no_picture"}`.
 
 `chats.list` says what it covers: `all`, every chat the account has; `seen`,
 every group the account is in plus each other chat the bridge has seen since
-pairing.
+pairing. The list is ordered by address, which no traffic moves, so a chat
+active between two pages' reads is neither skipped nor answered twice.
 
 `GET /sessions/{session}/chats/{chat}` answers one chat's facts: `address`,
 `kind`, `name`, `members`, `admin`, `broadcast` or `community` where

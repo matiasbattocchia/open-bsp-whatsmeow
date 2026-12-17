@@ -27,8 +27,12 @@ type fakeWire struct {
 	send       func(types.JID, *waE2E.Message, whatsmeow.SendRequestExtra) (whatsmeow.SendResponse, error)
 	download   func(whatsmeow.DownloadableMessage) ([]byte, error)
 
-	// the account's groups, read whole (joined_test.go)
+	// the account's groups, read whole (joined_test.go), and the writes on them
+	// (chatlist_test.go)
 	joined func() ([]*types.GroupInfo, error)
+	create func(whatsmeow.ReqCreateGroup) (*types.GroupInfo, error)
+	seats  func(types.JID, []types.JID, whatsmeow.ParticipantChange) ([]types.GroupParticipant, error)
+	write  func(call string, group types.JID) error // a rename, a leave
 }
 
 func (f *fakeWire) Download(_ context.Context, msg whatsmeow.DownloadableMessage) ([]byte, error) {

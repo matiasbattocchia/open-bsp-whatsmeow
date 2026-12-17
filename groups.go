@@ -545,6 +545,23 @@ func groupErrorText(err error) string {
 // in), 409 for somebody already in — so the consumer can say who did not make it.
 func participantFailures(session *Session, seats []types.GroupParticipant) []string {
 	var failed []string
+	for _, refusal := range seatRefusals(session, seats) {
+		failed = append(failed, refusal.Address+": "+refusal.Message)
+	}
+	return failed
+}
+
+// seatRefusal is a seat WhatsApp would not fill, or empty: the person, and why,
+// WhatsApp's code first.
+type seatRefusal struct {
+	Address string `json:"address"`
+	Message string `json:"message"`
+}
+
+// seatRefusals reads the seats WhatsApp refused off its answer to a create, an
+// add or a removal.
+func seatRefusals(session *Session, seats []types.GroupParticipant) []seatRefusal {
+	var refused []seatRefusal
 	for _, p := range seats {
 		if p.Error == 0 {
 			continue
@@ -556,9 +573,9 @@ func participantFailures(session *Session, seats []types.GroupParticipant) []str
 		case http.StatusConflict:
 			why += " (already in the group)"
 		}
-		failed = append(failed, canonicalUser(session, p.JID, p.PhoneNumber)+": "+why)
+		refused = append(refused, seatRefusal{Address: canonicalUser(session, p.JID, p.PhoneNumber), Message: why})
 	}
-	return failed
+	return refused
 }
 
 // rosterOf shapes a group's participants the way the consumer reads people:

@@ -191,6 +191,7 @@ func (s *Server) capabilities() map[string]any {
 		"pairing":  map[string]any{"methods": []string{"qr", "phone"}, "steps": []string{}},
 		"window":   map[string]any{"default_hours": int(DELIVERY_WINDOW.Hours()), "max_hours": int(WINDOW_MAX.Hours())},
 		"filter":   map[string]any{"watch_only": []string{"broadcast", "min_members"}},
+		"chats":    map[string]any{"list": "seen", "join": []string{}},
 		"history":  map[string]any{"at_pairing": true, "read": nil, "request": "before_message"},
 		"members": map[string]any{"roles": []string{"creator", "admin", "member"},
 			"joined_at": false, "invited_by": false, "paged": false},
