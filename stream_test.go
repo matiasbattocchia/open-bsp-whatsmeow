@@ -369,9 +369,9 @@ func TestAPullSessionsPictureComesWithEveryProfile(t *testing.T) {
 	m.stream = NewStream(m.store.DB, waLog.Noop)
 	session.receiver = m.stream
 	fetched := 0
-	m.fetchPicture = func(context.Context, *Session, types.JID) ([]byte, string, error) {
+	m.fetchPicture = func(context.Context, *Session, types.JID) ([]byte, string, *room, error) {
 		fetched++
-		return []byte("jpeg"), "image/jpeg", nil
+		return []byte("jpeg"), "image/jpeg", nil, nil
 	}
 	m.userInfo = func(context.Context, *Session, []types.JID) (map[types.JID]types.UserInfo, error) {
 		return map[types.JID]types.UserInfo{anaJID: {PictureID: "p1"}}, nil

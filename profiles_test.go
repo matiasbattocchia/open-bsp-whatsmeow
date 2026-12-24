@@ -124,9 +124,9 @@ func TestAProfileIsReadTheFirstTimeTheAccountMeetsSomebody(t *testing.T) {
 func TestAProfilePictureIsKeptThroughMedia(t *testing.T) {
 	m, session, _ := readingHarness(t)
 	var fetched []string
-	m.fetchPicture = func(_ context.Context, _ *Session, jid types.JID) ([]byte, string, error) {
+	m.fetchPicture = func(_ context.Context, _ *Session, jid types.JID) ([]byte, string, *room, error) {
 		fetched = append(fetched, jid.User)
-		return []byte("jpeg"), "image/jpeg", nil
+		return []byte("jpeg"), "image/jpeg", nil, nil
 	}
 	ctx := context.Background()
 	ana := queuedPerson{address: anaJID.User, jid: anaJID}
@@ -185,9 +185,9 @@ func TestTheAccountsOwnProfileIsASessionEvent(t *testing.T) {
 		return map[types.JID]types.UserInfo{self: {Status: "abierto de 9 a 18", PictureID: "o1"}}, nil
 	}
 	var fetched int
-	m.fetchPicture = func(context.Context, *Session, types.JID) ([]byte, string, error) {
+	m.fetchPicture = func(context.Context, *Session, types.JID) ([]byte, string, *room, error) {
 		fetched++
-		return []byte("jpeg"), "image/jpeg", nil
+		return []byte("jpeg"), "image/jpeg", nil, nil
 	}
 
 	m.readOwnProfile(session, false)

@@ -895,11 +895,11 @@ func buildMediaMessage(r *http.Request, session *Session, chat types.JID, req di
 			fmt.Errorf("file too large for WhatsApp: %d bytes (limit %d for %s)", file.Size, maxSize, kind)
 	}
 
-	data, release, status, err := fetchMedia(r.Context(), req.MediaURL, maxSize, mediaUploadTimeout(int(maxSize)))
+	data, held, status, err := fetchMedia(r.Context(), req.MediaURL, maxSize, mediaUploadTimeout(int(maxSize)))
 	if err != nil {
 		return nil, status, err
 	}
-	defer release()
+	defer held.leave()
 	if int64(len(data)) > maxSize {
 		return nil, http.StatusUnprocessableEntity,
 			fmt.Errorf("file too large for WhatsApp: >%d bytes for %s", maxSize, kind)
@@ -909,7 +909,7 @@ func buildMediaMessage(r *http.Request, session *Session, chat types.JID, req di
 	if err != nil {
 		// The media CDN's refusals are not typed; an upload that failed is
 		// worth another go.
-		return nil, http.StatusServiceUnavailable, fmt.Errorf("upload to WhatsApp: %w", err)
+		return nil, http.StatusServiceUnavailable, fmt.Errorf("upload to WhatsApp: %w", withoutLink(err))
 	}
 
 	mimetype := proto.String(file.MimeType)
@@ -1382,11 +1382,11 @@ func (s *Server) handleMedium(w http.ResponseWriter, r *http.Request) {
 		apiError(w, r, http.StatusInternalServerError, "", err.Error(), nil)
 		return
 	}
-	release, err := holdMedia(r.Context(), size)
+	held, err := readBudget.hold(r.Context(), size, "")
 	if err != nil {
 		return // the reader is gone
 	}
-	defer release()
+	defer held.leave()
 	medium, err := s.manager.stream.Medium(r.Context(), key, r.PathValue("id"))
 	if err != nil {
 		apiError(w, r, http.StatusInternalServerError, "", err.Error(), nil)
@@ -1400,20 +1400,10 @@ func (s *Server) handleMedium(w http.ResponseWriter, r *http.Request) {
 	if medium.Name != "" {
 		w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": medium.Name}))
 	}
-	defer boundReader(w)()
-	http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(medium.Data))
-}
-
-// FILE_READ_TIMEOUT is how long a reader may take over one file.
-const FILE_READ_TIMEOUT = 10 * time.Minute
-
-// boundReader gives w's reader FILE_READ_TIMEOUT for the file it is answered: its
-// bytes are held until the reader has them, so one that stops reading is let go,
-// and the file is there for its next try. It answers what lifts the bound.
-func boundReader(w http.ResponseWriter) (lift func()) {
-	answer := http.NewResponseController(w)
-	_ = answer.SetWriteDeadline(time.Now().Add(FILE_READ_TIMEOUT))
-	return func() { _ = answer.SetWriteDeadline(time.Time{}) }
+	held.keep(int64(len(medium.Data)))
+	answer := boundReader(w)
+	defer answer.unbind()
+	http.ServeContent(answer, r, "", time.Time{}, bytes.NewReader(medium.Data))
 }
 
 // handleSessionStatus answers a session in contract 2's shape, which carries

@@ -889,8 +889,15 @@ resolves to `GET /sessions/{session}/media/{id}` with the same bearer.
   expired platform reference is renewed by the bridge. A flood answers `429`.
 - History media: a bridge that cannot fetch them (WhatsApp's are often gone from
   its CDN) sends `media_placeholder`.
+- A `GET` may wait for other reads, WhatsApp's bridge holding a file in memory
+  as it answers it: a file up to 4 MB for others as small, a larger one for the
+  larger ones asked before it. A reader that takes nothing of its file for 10
+  seconds, or takes 10 minutes over it, is cut off. So give the `GET` of a large
+  file minutes, and ask again for one that failed before acknowledging its item:
+  the file is there until then, and gone after.
 - A push session's media are posted to its receiver before the batch, as in
-  contract 1.
+  contract 1. The WhatsApp bridge posts files up to 100 MB; a larger one arrives
+  as `media_placeholder`.
 
 ## Intake and delivery guarantees
 

@@ -14,15 +14,15 @@ import (
 
 	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/proto/waHistorySync"
-	"golang.org/x/sync/semaphore"
 )
 
 // A file is handled whole: its bytes are read, decrypted or encrypted, and handed
 // to the store, a receiver or WhatsApp. What a file weighs is its sender's word,
 // and anybody who knows the number sends one. So a file is refused by the size it
 // declares before a byte of it is read, no more than its limit is read whatever
-// it declared, all the files handled at once fit in MEDIA_MEMORY, and a message
-// whose file stopped the process is not let stop it without end (MEDIA_TRIES).
+// it declared, the files handled at once have to fit in memory (room.go), and a
+// message whose file stopped the process is not let stop it without end
+// (MEDIA_TRIES).
 
 const (
 	// MEDIA_MAX is the largest file the bridge reads for a push session, whose
@@ -33,43 +33,19 @@ const (
 	// PICTURE_MAX is the largest profile picture the bridge reads.
 	PICTURE_MAX = 10 << 20
 
-	// HISTORY_MAX is the largest history sync the bridge imports, inflated, and
-	// HISTORY_BLOB_MAX as it is downloaded. HISTORY_MEMORY is what the ones
-	// imported at once add up to, a larger one being imported alone: read into its
-	// messages a sync takes several times its size, twenty when they are short.
-	HISTORY_MAX      = 128 << 20
-	HISTORY_BLOB_MAX = HISTORY_MAX / 2
-	HISTORY_MEMORY   = 32 << 20
-
-	// MEDIA_MEMORY is what the files handled at once may take in memory, over
-	// every session, and MEDIA_COPIES how many times each is counted: as it is
-	// read and as it is handed on, a file is there twice. One that does not fit
-	// waits for its turn.
-	MEDIA_MEMORY = 256 << 20
-	MEDIA_COPIES = 2
+	// HISTORY_INFLATES is how many times larger than its download a history sync
+	// is taken to be until it is known.
+	HISTORY_INFLATES = 8
 
 	// MEDIA_TRIES is how many times the process may stop while it handles one
 	// message's file: past it the message arrives without the file.
 	MEDIA_TRIES = 3
 )
 
-// mediaMemory and historyMemory are the process's, whatever sessions it holds. An
-// import waits for mediaMemory while it holds historyMemory, never the other way
-// around.
-var (
-	mediaMemory   = semaphore.NewWeighted(MEDIA_MEMORY)
-	historyMemory = semaphore.NewWeighted(HISTORY_MEMORY)
-)
-
-// holdMedia waits until a file of size bytes fits beside those being handled, and
-// answers what gives its room back once its bytes are let go.
-func holdMedia(ctx context.Context, size int64) (release func(), err error) {
-	weight := min(max(size, 1)*MEDIA_COPIES, MEDIA_MEMORY)
-	if err := mediaMemory.Acquire(ctx, weight); err != nil {
-		return nil, err
-	}
-	return func() { mediaMemory.Release(weight) }, nil
-}
+// HISTORY_MAX is the largest history sync the bridge imports, inflated; one is
+// downloaded up to half of it. Read into its messages a sync
+// takes several times its size, twenty when they are short.
+var HISTORY_MAX int64 = 128 << 20
 
 // errOverLimit is a file larger than what was to be read of it.
 var errOverLimit = errors.New("the file is larger than what is read of it")
@@ -78,47 +54,68 @@ var errOverLimit = errors.New("the file is larger than what is read of it")
 // its last block and the MAC after it.
 const MEDIA_SEAL = 16 + 10
 
-type mediaLimitKey struct{}
+type mediaReadKey struct{}
 
-// readingAtMost has a download by the session's client read a file of size bytes
-// at most; one whose context says nothing reads MEDIA_MAX.
-func readingAtMost(ctx context.Context, size int64) context.Context {
-	return context.WithValue(ctx, mediaLimitKey{}, size)
+// mediaRead is what a download by the session's client may do: read so many bytes of a
+// file, while they come.
+type mediaRead struct {
+	most  int64
+	stall *stall
 }
 
 // mediaTransport is how a session's client reaches WhatsApp's media servers. The
-// client reads an answer to its end into memory, however long it is, so the
-// answer is cut here: reading past the limit is errOverLimit.
+// client reads an answer to its end into memory, however long it is and however long it
+// takes, so the answer is cut here: reading past the limit is errOverLimit, and a
+// server that sends nothing for DOWNLOAD_STALL is errStalled. A file sent ends the same
+// way, when WhatsApp takes nothing of it.
 type mediaTransport struct {
 	inner http.RoundTripper
 }
 
 func (t mediaTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	resp, err := t.inner.RoundTrip(req)
-	if err != nil {
-		return nil, err
-	}
-	limit, ok := req.Context().Value(mediaLimitKey{}).(int64)
+	allowed, ok := req.Context().Value(mediaReadKey{}).(mediaRead)
 	if !ok {
-		limit = MEDIA_MAX
+		allowed.most = MEDIA_MAX
 	}
-	limit += MEDIA_SEAL
-	if resp.ContentLength > limit {
-		// Refused at the first read, not here: the client takes an error of the
-		// transport's for the network's, and asks again.
-		limit = -1
+	ctx, cancel := context.WithCancelCause(req.Context())
+	bounded, watch := req.WithContext(ctx), watchStall(cancel, DOWNLOAD_STALL)
+	if req.Body != nil {
+		watch.stop()
+		watch = watchStall(cancel, UPLOAD_STALL)
+		bounded.Body = sending{req.Body, watch, UPLOAD_ANSWER}
 	}
-	resp.Body = &limitedBody{ReadCloser: resp.Body, left: limit}
+	resp, err := t.inner.RoundTrip(bounded)
+	watch.stop()
+	if err != nil {
+		if err = ofStall(ctx, err); req.Body != nil || !errors.Is(err, errStalled) {
+			return nil, err
+		}
+		// Said at the first read, not here, as is an answer too long: the client
+		// takes an error of the transport's for the network's, and asks the same
+		// server again before it asks the next one.
+		return &http.Response{
+			Status: "200 OK", StatusCode: http.StatusOK, Proto: "HTTP/1.1", ProtoMajor: 1, ProtoMinor: 1,
+			Header: http.Header{}, ContentLength: -1, Request: req, Body: failing{err},
+		}, nil
+	}
+	left := allowed.most + MEDIA_SEAL
+	if resp.ContentLength > left {
+		left = -1
+	}
+	resp.Body = &mediaBody{ReadCloser: resp.Body, left: left, ctx: ctx,
+		stalls: [2]*stall{watchStall(cancel, DOWNLOAD_STALL), allowed.stall}}
 	return resp, nil
 }
 
-// limitedBody is an answer read up to a limit, and an error past it.
-type limitedBody struct {
+// mediaBody is an answer read up to a limit, while it comes.
+type mediaBody struct {
 	io.ReadCloser
-	left int64 // -1: nothing of it is read
+	left   int64 // -1: nothing of it is read
+	ctx    context.Context
+	stalls [2]*stall // the server's and the whole download's
 }
 
-func (b *limitedBody) Read(p []byte) (int, error) {
+func (b *mediaBody) Read(p []byte) (int, error) {
 	if b.left < 0 {
 		return 0, errOverLimit
 	}
@@ -126,14 +123,29 @@ func (b *limitedBody) Read(p []byte) (int, error) {
 		p = p[:b.left+1] // one past the limit tells an answer that ends there from one that goes on
 	}
 	n, err := b.ReadCloser.Read(p)
+	if n > 0 {
+		b.stalls[0].moved()
+		b.stalls[1].moved()
+	}
 	if b.left -= int64(n); b.left < 0 {
 		return 0, errOverLimit
 	}
-	return n, err
+	return n, ofStall(b.ctx, err)
 }
 
+func (b *mediaBody) Close() error {
+	b.stalls[0].stop()
+	return b.ReadCloser.Close()
+}
+
+// failing is an answer whose first read is an error.
+type failing struct{ err error }
+
+func (b failing) Read([]byte) (int, error) { return 0, b.err }
+func (failing) Close() error               { return nil }
+
 // newMediaHTTP is the HTTP client a session's client downloads and uploads with:
-// its own connections, as whatsmeow gives it, behind the limit.
+// its own connections, as whatsmeow gives it, behind the limits.
 func newMediaHTTP() *http.Client {
 	return &http.Client{Transport: mediaTransport{http.DefaultTransport.(*http.Transport).Clone()}}
 }
@@ -145,6 +157,80 @@ func mediaMax(session *Session) (most int64, whose string) {
 		return STREAM_MEDIA_MAX, "the stream keeps"
 	}
 	return MEDIA_MAX, "the bridge reads"
+}
+
+// download is a file read from WhatsApp's media servers into memory.
+type download struct {
+	declared, most int64
+	hold           func(ctx context.Context, size int64) (*room, error)
+	read           func(ctx context.Context) ([]byte, error)
+}
+
+// run downloads the file and answers it with the room its bytes take, which the caller
+// leaves once they are let go. It takes the room its sender declared for it. One that
+// is larger after all, and there are senders who say it wrong, is read again with the
+// most there is, as is one that declares nothing. One that stalls gives its room back,
+// for the files that wait, and is asked for again (DOWNLOAD_RETRY).
+func (d download) run(ctx context.Context) ([]byte, *room, error) {
+	size, stalls := d.declared, 0
+	if size <= 0 || size > d.most {
+		size = d.most
+	}
+	for {
+		data, held, err := d.once(ctx, size)
+		var wait time.Duration
+		switch {
+		case err == nil:
+			return data, held, nil
+		case errors.Is(err, errOverLimit) && size < d.most:
+			size = d.most
+		case errors.Is(err, errStalled) && stalls < len(DOWNLOAD_RETRY):
+			wait = DOWNLOAD_RETRY[stalls]
+			stalls++
+		default:
+			return nil, nil, err
+		}
+		time.Sleep(wait)
+	}
+}
+
+// once is one try at the file, with the room it has: kept when the file came, and given
+// back however else the try ends.
+func (d download) once(ctx context.Context, size int64) ([]byte, *room, error) {
+	held, err := d.hold(ctx, size)
+	if err != nil {
+		return nil, nil, err
+	}
+	came := false
+	defer func() {
+		if !came {
+			held.leave()
+		}
+	}()
+	data, err := d.within(ctx, size)
+	if err != nil {
+		return nil, nil, err
+	}
+	came = true
+	return data, held, nil
+}
+
+// within has the client read the file, so many bytes at most: errOverLimit when it has
+// more, errStalled when nothing of it came for DOWNLOAD_PATIENCE, whatever the client
+// was waiting for.
+func (d download) within(ctx context.Context, size int64) ([]byte, error) {
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	watch := watchStall(cancel, DOWNLOAD_PATIENCE)
+	defer watch.stop()
+	data, err := d.read(context.WithValue(ctx, mediaReadKey{}, mediaRead{size, watch}))
+	if err != nil {
+		return nil, ofStall(ctx, err)
+	}
+	if int64(len(data)) > size {
+		return nil, errOverLimit
+	}
+	return data, nil
 }
 
 // errUncounted is a file left untouched because the try could not be counted: the
@@ -177,94 +263,84 @@ func (m *Manager) carryMedium(session *Session, id string, media *inboundMedia) 
 		return "", 0, fmt.Errorf("download media: the bridge stopped %d times while it handled this file", tries-1)
 	}
 
-	err = withRoom(int64(media.size), most, func(room int64) (err error) {
-		uri, size, err = m.carryWithin(session, media, room)
-		return err
-	})
-	m.forgetTry(key, mediaTry(id))
-	if errors.Is(err, errOverLimit) {
+	receiver := session.receiver.Base()
+	data, held, err := download{
+		declared: int64(media.size),
+		most:     most,
+		hold: func(ctx context.Context, size int64) (*room, error) {
+			return carryBudget.hold(ctx, size, receiver)
+		},
+		read: func(ctx context.Context) ([]byte, error) {
+			return m.wireOf(session).Download(ctx, media.source)
+		},
+	}.run(context.Background())
+	defer held.leave()
+	switch {
+	case errors.Is(err, errOverLimit):
 		err = fmt.Errorf("store media: a medium declared as %d bytes is over the %d %s", media.size, most, whose)
-	}
-	return uri, size, err
-}
-
-// withRoom has read read a file with the room its sender declared for it. One that
-// is larger after all, and there are senders who say it wrong, is read again with
-// the most there is, as is one that declares nothing.
-func withRoom(declared, most int64, read func(room int64) error) error {
-	if declared > 0 && declared < most {
-		if err := read(declared); !errors.Is(err, errOverLimit) {
-			return err
+	case err != nil:
+		err = fmt.Errorf("download media: %w", err)
+	default:
+		if receiver != "" {
+			held.keep(int64(len(data))) // posted as it is, with no copy (OpenBSP.upload)
+		}
+		if uri, err = session.receiver.UploadMedia(session, media.name, media.mime, data); err != nil {
+			err = fmt.Errorf("store media: %w", err)
 		}
 	}
-	return read(most)
+	m.forgetTry(key, mediaTry(id))
+	return uri, int64(len(data)), err
 }
 
-// carryWithin is carryMedium with room for so many bytes: errOverLimit when the
-// medium has more.
-func (m *Manager) carryWithin(session *Session, media *inboundMedia, room int64) (uri string, size int64, err error) {
-	ctx := context.Background()
-	release, err := holdMedia(ctx, room)
-	if err != nil {
-		return "", 0, err
-	}
-	defer release()
-
-	data, err := m.wireOf(session).Download(readingAtMost(ctx, room), media.source)
-	if err != nil {
-		return "", 0, fmt.Errorf("download media: %w", err)
-	}
-	if int64(len(data)) > room {
-		return "", 0, errOverLimit
-	}
-	if uri, err = session.receiver.UploadMedia(session, media.name, media.mime, data); err != nil {
-		return "", 0, fmt.Errorf("store media: %w", err)
-	}
-	return uri, int64(len(data)), nil
-}
-
-// fetchHistory fetches the history sync notif names and reads it, once what it
-// inflates to is known to fit; whatsmeow keeps the names, secrets and settings it
-// carries. release gives its room back once it is imported, and is never nil.
-func fetchHistory(ctx context.Context, session *Session, notif *waE2E.HistorySyncNotification) (data *waHistorySync.HistorySync, release func(), err error) {
-	release = func() {}
-	blob := notif.GetInitialHistBootstrapInlinePayload()
+// fetchHistory fetches a kept history sync and reads it, once what it inflates to is
+// known to fit; whatsmeow keeps the names, secrets and settings it carries. It answers
+// the sync with its room, left once it is imported.
+func (m *Manager) fetchHistory(ctx context.Context, session *Session, row *pendingHistory) (*waHistorySync.HistorySync, *room, error) {
+	var held *room
+	blob := row.notif.GetInitialHistBootstrapInlinePayload()
 	if blob == nil {
-		if blob, err = downloadHistory(ctx, session, notif); err != nil {
-			return nil, release, err
+		var err error
+		size, most := row.notif.GetFileLength(), HISTORY_MAX/2
+		if size > uint64(most) {
+			return nil, nil, fmt.Errorf("a history sync of %d bytes is over the %d the bridge reads", size, most)
+		}
+		if blob, held, err = (download{
+			declared: int64(size),
+			most:     most,
+			hold: func(ctx context.Context, size int64) (*room, error) {
+				return historyLane.hold(ctx, size*HISTORY_INFLATES, "")
+			},
+			read: func(ctx context.Context) ([]byte, error) { return session.Client.Download(ctx, &row.notif) },
+		}).run(ctx); err != nil {
+			return nil, nil, fmt.Errorf("failed to download: %w", err)
 		}
 	}
-	size, err := inflatedSize(blob)
-	if err != nil {
-		return nil, release, err
-	}
-	weight := min(size+int64(len(blob)), HISTORY_MEMORY)
-	if err := historyMemory.Acquire(ctx, weight); err != nil {
-		return nil, release, err
-	}
-	release = func() { historyMemory.Release(weight) }
-	// handed the bytes, whatsmeow downloads nothing
-	data, err = session.Client.DownloadHistorySync(ctx, &waE2E.HistorySyncNotification{InitialHistBootstrapInlinePayload: blob}, true)
-	return data, release, err
-}
+	read := false
+	defer func() {
+		if !read {
+			held.leave()
+		}
+	}()
 
-func downloadHistory(ctx context.Context, session *Session, notif *waE2E.HistorySyncNotification) (blob []byte, err error) {
-	size := notif.GetFileLength()
-	if size > HISTORY_BLOB_MAX {
-		return nil, fmt.Errorf("a history sync of %d bytes is over the %d the bridge reads", size, HISTORY_BLOB_MAX)
+	inflated, err := inflatedSize(blob)
+	if err != nil {
+		return nil, nil, err
 	}
-	err = withRoom(int64(size), HISTORY_BLOB_MAX, func(room int64) error {
-		release, err := holdMedia(ctx, room)
-		if err != nil {
-			return err
+	weight := min(inflated+int64(len(blob)), historyLane.size)
+	if held == nil || held.weight < weight {
+		held.leave()
+		if held, err = historyLane.hold(ctx, weight, ""); err != nil {
+			return nil, nil, err
 		}
-		defer release()
-		if blob, err = session.Client.Download(readingAtMost(ctx, room), notif); err != nil {
-			return fmt.Errorf("failed to download: %w", err)
-		}
-		return nil
-	})
-	return blob, err
+	}
+	held.keep(weight)
+	// handed the bytes, whatsmeow downloads nothing
+	data, err := session.Client.DownloadHistorySync(ctx, &waE2E.HistorySyncNotification{InitialHistBootstrapInlinePayload: blob}, true)
+	if err != nil {
+		return nil, nil, err
+	}
+	read = true
+	return data, held, nil
 }
 
 // inflatedSize is what a history sync's blob inflates to, read without keeping it.
@@ -284,18 +360,19 @@ func inflatedSize(blob []byte) (int64, error) {
 }
 
 // fetchMedia reads the file a dispatch names by link, up to one byte past most, so
-// that a larger one shows, and holds the memory it takes (release). The storage has
-// wait to answer, and as much again to give the file over: one that hangs would hold
-// the dispatch, and its key, for good. It ends with ctx, its caller's. An error comes
+// that a larger one shows, and answers it with its room. The storage has wait to
+// answer, and as much again to give the file over, while it sends some of it every
+// DOWNLOAD_STALL: one that hangs would hold the dispatch, its key and the room for
+// good. It ends with ctx, its caller's. An error comes
 // with the dispatch's status, 422 for a file that stays missing and 503 for the
 // rest, and never says the link, which is signed: whoever reads it could take the
 // file, and the answer is kept, by the bridge and by its caller, and logged.
-func fetchMedia(ctx context.Context, link string, most int64, wait time.Duration) (data []byte, release func(), status int, err error) {
+func fetchMedia(ctx context.Context, link string, most int64, wait time.Duration) (data []byte, held *room, status int, err error) {
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
 	late := time.AfterFunc(wait, func() { cancel(fmt.Errorf("storage took over %s", wait)) })
 	defer late.Stop()
-	failed := func(doing string, err error) ([]byte, func(), int, error) {
+	failed := func(doing string, err error) ([]byte, *room, int, error) {
 		if ctx.Err() != nil {
 			err = context.Cause(ctx)
 		}
@@ -320,22 +397,31 @@ func fetchMedia(ctx context.Context, link string, most int64, wait time.Duration
 		return nil, nil, status, fmt.Errorf("fetch media: storage responded %d", resp.StatusCode)
 	}
 
-	size := resp.ContentLength
-	if size < 0 || size > most {
-		size = most
-	}
 	late.Stop() // the wait for room is not the storage's
-	release, err = holdMedia(ctx, size)
+	held, err = holdAnswer(ctx, carryBudget, resp, most)
 	if err != nil {
 		return failed("read", err)
 	}
 	late.Reset(wait)
-	data, err = io.ReadAll(io.LimitReader(resp.Body, most+1))
+	watch := watchStall(cancel, DOWNLOAD_STALL)
+	defer watch.stop()
+	body := &mediaBody{ReadCloser: resp.Body, left: most + 1, ctx: ctx, stalls: [2]*stall{watch}}
+	data, err = io.ReadAll(io.LimitReader(body, most+1))
 	if err != nil {
-		release()
+		held.leave()
 		return failed("read", err)
 	}
-	return data, release, http.StatusOK, nil
+	return data, held, http.StatusOK, nil
+}
+
+// holdAnswer waits for the room resp's body takes in budget, of which no more than most
+// is read, by the size it says.
+func holdAnswer(ctx context.Context, budget *budget, resp *http.Response, most int64) (*room, error) {
+	size := resp.ContentLength
+	if size < 0 || size > most {
+		size = most
+	}
+	return budget.hold(ctx, size, "")
 }
 
 // withoutLink is err without the link it is about, which net/url and net/http quote

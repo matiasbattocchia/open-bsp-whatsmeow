@@ -34,10 +34,11 @@ type cdnWire struct {
 }
 
 func (w *cdnWire) Download(ctx context.Context, _ whatsmeow.DownloadableMessage) ([]byte, error) {
-	room, ok := ctx.Value(mediaLimitKey{}).(int64)
+	read, ok := ctx.Value(mediaReadKey{}).(mediaRead)
 	if !ok {
 		return nil, errors.New("a download that says nothing of how much it reads")
 	}
+	room := read.most
 	w.rooms = append(w.rooms, room)
 	if w.size > room {
 		return nil, fmt.Errorf("failed to download media from last host: %w", errOverLimit)
@@ -200,7 +201,7 @@ func TestASessionsClientStopsReadingAtTheLimit(t *testing.T) {
 			length.Store(test.length)
 			says.Store(test.says)
 			data, _, err := client.DangerousInternals().DownloadPossiblyEncryptedMediaWithRetries(
-				readingAtMost(context.Background(), limit), cdn.URL, nil)
+				context.WithValue(context.Background(), mediaReadKey{}, mediaRead{most: limit}), cdn.URL, nil)
 			if test.fits {
 				if err != nil || int64(len(data)) != test.length {
 					t.Fatalf("a file of the limit: %d bytes, %v", len(data), err)
@@ -335,8 +336,8 @@ func TestFilesHandledAtOnceFitInMemory(t *testing.T) {
 		})
 	}
 	wg.Wait()
-	if most*MEDIA_COPIES > MEDIA_MEMORY {
-		t.Errorf("%d bytes of files were handled at once, over the %d that fit", most, MEDIA_MEMORY/MEDIA_COPIES)
+	if most*FILE_COPIES > CARRY_LARGE {
+		t.Errorf("%d bytes of files were handled at once, over the %d that fit", most, CARRY_LARGE/FILE_COPIES)
 	}
 	if got := len(streamMessages(t, m.stream, session.key().String())); got != 20 {
 		t.Errorf("%d of 20 messages arrived", got)
@@ -397,12 +398,13 @@ func TestAHistorySyncIsInflatedToItsLimit(t *testing.T) {
 	}
 	_ = w.Close()
 
-	_, session, _ := intakeHarness(t)
+	m, session, _ := intakeHarness(t)
+	row := &pendingHistory{}
+	row.notif.InitialHistBootstrapInlinePayload = blob.Bytes()
 	var before, after runtime.MemStats
 	runtime.ReadMemStats(&before)
-	_, release, err := fetchHistory(context.Background(), session,
-		&waE2E.HistorySyncNotification{InitialHistBootstrapInlinePayload: blob.Bytes()})
-	release()
+	_, held, err := m.fetchHistory(context.Background(), session, row)
+	held.leave()
 	runtime.ReadMemStats(&after)
 	if err == nil || !strings.Contains(err.Error(), "inflates to more than") {
 		t.Errorf("a history sync past the limit: %v", err)

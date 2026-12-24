@@ -34,13 +34,26 @@ open-bsp-whatsmeow ─►  whatsapp-web-webhook     (inbound messages)   │
   session's window (12 hours unless it or `WINDOW_HOURS` says otherwise) and a
   500 for 5 minutes; a 4xx is the receiver's final answer and is dropped. What
   the window drops, a `gap` word says. A restart resumes every lane.
-- **Files fit in memory** — the files being carried at once, over every session,
-  take 256 MB at most, and one that does not fit waits for its turn. One its
-  sender declares over the limit (50 MB for a pull session, 100 MB for a push
-  one) is not downloaded, and none is read past it whatever it declared: its
-  message arrives as a `media_placeholder` with the reason, as does one whose
-  file stopped the process three times. Under a memory limit, give the bridge
-  1 GB.
+- **Files fit in memory** — a file is held whole while it is handled, so the
+  ones handled at once, over every session, have room for 364 MB, each counted
+  twice, and one that does not fit waits. The files carried (downloaded, sent, a
+  profile's picture) and the ones a consumer reads (`GET /media`) have their
+  own, and in either the files up to 4 MB and the larger ones do: a file waits
+  for its own kind alone, in the order they came. Under a memory limit, give the
+  bridge 1 GB: with all of it taken the process peaks under 900 MB.
+- **A file has a limit** — 50 MB for a pull session, 100 MB for a push one. One
+  its sender declares over it is not downloaded, and none is read past it
+  whatever it declared: its message arrives as a `media_placeholder` with the
+  reason, as does one whose file stopped the process three times.
+- **A file that stops moving is let go** — a server of WhatsApp's that sends
+  nothing for 20 seconds is left for the next one, and a download that stalls
+  is tried five times, then its message arrives as a `media_placeholder`; a slow
+  one that comes has all the time it takes. A push receiver that takes nothing
+  for 30 seconds is let go, and so is a consumer that reads nothing for 10. A
+  receiver that is slow and takes the file has up to 5 minutes for it. One
+  receiver has half the room at most, so the others' files up to 50 MB go on;
+  two slow ones at once, with 100 MB each, hold up every session's files over
+  4 MB until they are through. Messages and smaller files go on.
 - **No Supabase credentials** — the bridge only holds the shared
   `BRIDGE_TOKEN` and talks to the three edge functions over HTTP.
 - **One replica by design** — a WhatsApp session is a single WebSocket.

@@ -384,7 +384,7 @@ type Manager struct {
 	// How a profile and its picture are read (profiles.go), nil the session's own
 	// client, and how often, zero PROFILE_TICK.
 	userInfo     func(context.Context, *Session, []types.JID) (map[types.JID]types.UserInfo, error)
-	fetchPicture func(context.Context, *Session, types.JID) ([]byte, string, error)
+	fetchPicture func(context.Context, *Session, types.JID) ([]byte, string, *room, error)
 	profileTick  time.Duration
 
 	// What each account may still ask WhatsApp (limits.go), and how a read or a

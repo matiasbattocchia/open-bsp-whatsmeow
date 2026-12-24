@@ -272,20 +272,17 @@ func (s *Server) handlePersonPicture(w http.ResponseWriter, r *http.Request) {
 		callFailed(w, r, err)
 		return
 	}
-	release, err := holdMedia(r.Context(), PICTURE_MAX)
-	if err != nil {
-		return // the reader is gone
-	}
-	defer release()
-	data, mimeType, err := downloadPicture(r.Context(), info.URL)
+	data, mimeType, held, err := downloadPicture(r.Context(), info.URL, readBudget)
+	defer held.leave()
 	if err != nil {
 		apiError(w, r, http.StatusServiceUnavailable, "", "picture: "+err.Error(), nil)
 		return
 	}
 	w.Header().Set("Content-Type", mimeType)
 	w.Header().Set("Picture-Id", info.ID)
-	defer boundReader(w)()
-	_, _ = w.Write(data)
+	answer := boundReader(w)
+	defer answer.unbind()
+	_, _ = answer.Write(data)
 }
 
 // memberAnswer is one seat of a group: the person, the name the account has for

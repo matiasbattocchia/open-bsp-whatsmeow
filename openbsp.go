@@ -489,9 +489,8 @@ func (o *OpenBSP) UploadPicture(session *Session, name, mimeType string, data []
 
 // upload posts bytes to /media, in folder when one is named.
 func (o *OpenBSP) upload(organizationAddress, name, mimeType string, data []byte, folder string) (string, error) {
-	var body bytes.Buffer
-	body.Grow(len(data) + 4<<10) // whole at once: grown by the fields after the bytes, it would hold them twice more
-	form := multipart.NewWriter(&body)
+	var around bytes.Buffer // the form but the bytes, which go between its two halves as they are
+	form := multipart.NewWriter(&around)
 
 	filename := name
 	if filename == "" {
@@ -505,13 +504,10 @@ func (o *OpenBSP) upload(organizationAddress, name, mimeType string, data []byte
 		`form-data; name="file"; filename="%s"`, quoteEscaper.Replace(filename),
 	))
 	header.Set("Content-Type", mimeType)
-	part, err := form.CreatePart(header)
-	if err != nil {
+	if _, err := form.CreatePart(header); err != nil {
 		return "", err
 	}
-	if _, err := part.Write(data); err != nil {
-		return "", err
-	}
+	before := around.Len()
 	if name != "" {
 		if err := form.WriteField("name", name); err != nil {
 			return "", err
@@ -529,23 +525,34 @@ func (o *OpenBSP) upload(organizationAddress, name, mimeType string, data []byte
 		return "", err
 	}
 
-	ctx, cancel := context.WithTimeout(
-		context.Background(), mediaUploadTimeout(len(data)),
-	)
-	defer cancel()
+	// A receiver may take its time, and one that takes nothing is let go: the bytes, and
+	// the room they have, are held until it answers.
+	most := mediaUploadTimeout(len(data))
+	ctx, done := context.WithTimeout(context.Background(), most)
+	defer done()
+	ctx, cancel := context.WithCancelCause(ctx)
+	watch := watchStall(cancel, UPLOAD_STALL)
+	defer watch.stop()
 
 	req, err := http.NewRequestWithContext(
-		ctx, http.MethodPost, o.baseURL+"/whatsapp-web-webhook/media", &body,
+		ctx, http.MethodPost, o.baseURL+"/whatsapp-web-webhook/media", http.NoBody,
 	)
 	if err != nil {
 		return "", err
 	}
+	req.ContentLength = int64(around.Len() + len(data))
+	req.GetBody = func() (io.ReadCloser, error) {
+		return sending{io.MultiReader(
+			bytes.NewReader(around.Bytes()[:before]), bytes.NewReader(data), bytes.NewReader(around.Bytes()[before:]),
+		), watch, most}, nil
+	}
+	req.Body, _ = req.GetBody()
 	req.Header.Set("Authorization", "Bearer "+o.token)
 	req.Header.Set("Content-Type", form.FormDataContentType())
 
 	resp, err := o.mediaHTTP.Do(req)
 	if err != nil {
-		return "", err
+		return "", ofStall(ctx, err)
 	}
 	defer resp.Body.Close()
 

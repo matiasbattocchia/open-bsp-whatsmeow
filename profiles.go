@@ -412,14 +412,10 @@ func (m *Manager) pictureOf(ctx context.Context, session *Session, person queued
 	}
 	fetch := m.fetchPicture
 	if fetch == nil {
-		fetch = fetchPicture
+		fetch = m.downloadThumbnail
 	}
-	release, err := holdMedia(ctx, PICTURE_MAX)
-	if err != nil {
-		return ""
-	}
-	defer release()
-	data, mime, err := fetch(ctx, session, person.jid)
+	data, mime, held, err := fetch(ctx, session, person.jid)
+	defer held.leave()
 	if err != nil {
 		m.log.Warnf("Fetch picture of %s for %s failed: %v", person.address, session.Address, err)
 		return ""
@@ -435,46 +431,62 @@ func (m *Manager) pictureOf(ctx context.Context, session *Session, person queued
 	return uri
 }
 
-// fetchPicture downloads a person's profile thumbnail, what an avatar shows: a
-// picture's URL answers a plain GET until it expires.
-func fetchPicture(ctx context.Context, session *Session, jid types.JID) ([]byte, string, error) {
-	info, err := session.Client.GetProfilePictureInfo(ctx, jid, &whatsmeow.GetProfilePictureParams{Preview: true})
+// downloadThumbnail downloads a person's profile thumbnail, what an avatar shows, and
+// answers it with its type and its room: a picture's URL answers a plain GET until it
+// expires.
+func (m *Manager) downloadThumbnail(ctx context.Context, session *Session, jid types.JID) ([]byte, string, *room, error) {
+	info, err := m.wireOf(session).GetProfilePictureInfo(ctx, jid, &whatsmeow.GetProfilePictureParams{Preview: true})
 	if err != nil || info == nil || info.URL == "" {
 		if errors.Is(err, whatsmeow.ErrProfilePictureNotSet) || errors.Is(err, whatsmeow.ErrProfilePictureUnauthorized) {
-			return nil, "", nil
+			return nil, "", nil, nil
 		}
-		return nil, "", err
+		return nil, "", nil, err
 	}
-	return downloadPicture(ctx, info.URL)
+	return downloadPicture(ctx, info.URL, carryBudget)
 }
 
-// downloadPicture fetches a picture's bytes off the link WhatsApp answered for
-// it, at most PICTURE_MAX, and their type.
-func downloadPicture(ctx context.Context, link string) ([]byte, string, error) {
-	ctx, cancel := context.WithTimeout(ctx, PICTURE_TIMEOUT)
-	defer cancel()
+// downloadPicture fetches a picture's bytes off the link WhatsApp answered for it, at
+// most PICTURE_MAX, once its server answered and there is room for them in budget, and
+// answers them with their type and that room.
+func downloadPicture(ctx context.Context, link string, budget *budget) (data []byte, mime string, held *room, err error) {
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	late := time.AfterFunc(PICTURE_TIMEOUT, func() { cancel(fmt.Errorf("a picture took over %s", PICTURE_TIMEOUT)) })
+	defer late.Stop()
+	defer func() {
+		if err != nil {
+			held.leave()
+			held = nil
+			if cause := context.Cause(ctx); cause != nil {
+				err = cause
+			}
+		}
+	}()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, link, nil)
 	if err != nil {
-		return nil, "", err
+		return nil, "", nil, err
 	}
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
-		return nil, "", err
+		return nil, "", nil, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, "", fmt.Errorf("picture responded %d", resp.StatusCode)
+		return nil, "", nil, fmt.Errorf("picture responded %d", resp.StatusCode)
 	}
-	data, err := io.ReadAll(io.LimitReader(resp.Body, PICTURE_MAX+1))
-	if err != nil {
-		return nil, "", err
+	late.Stop() // the wait for room is not the server's
+	if held, err = holdAnswer(ctx, budget, resp, PICTURE_MAX); err != nil {
+		return nil, "", nil, err
+	}
+	late.Reset(PICTURE_TIMEOUT)
+	if data, err = io.ReadAll(io.LimitReader(resp.Body, PICTURE_MAX+1)); err != nil {
+		return nil, "", held, err
 	}
 	if len(data) > PICTURE_MAX {
-		return nil, "", fmt.Errorf("a picture of more than the %d bytes read of one", PICTURE_MAX)
+		return nil, "", held, fmt.Errorf("a picture of more than the %d bytes read of one", PICTURE_MAX)
 	}
-	mime := resp.Header.Get("Content-Type")
-	if mime == "" {
+	if mime = resp.Header.Get("Content-Type"); mime == "" {
 		mime = "image/jpeg"
 	}
-	return data, mime, nil
+	return data, mime, held, nil
 }

@@ -599,8 +599,8 @@ func (m *Manager) importOne(ctx context.Context, session *Session, row *pendingH
 		return false, row.unread
 	}
 	history := &events.HistorySync{Notification: &row.notif}
-	data, release, err := fetchHistory(ctx, session, &row.notif)
-	defer release()
+	data, held, err := m.fetchHistory(ctx, session, row)
+	defer held.leave()
 	if err != nil {
 		return false, err
 	}
