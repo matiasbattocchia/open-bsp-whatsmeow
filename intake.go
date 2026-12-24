@@ -145,28 +145,17 @@ func (m *Manager) handled(session *Session, evt any) bool {
 		return false
 	}
 	if err == nil {
-		if m.tries.failed(key, id) {
-			if _, err := m.store.DB.Exec(`
-				delete from bridge_intake_tries where address = $1 and message_id = $2`, key, id); err != nil {
-				m.log.Warnf("Forget the tries of message %s for %s failed: %v", id, key, err)
-			} else {
-				m.tries.note(key, id, false)
-			}
-		}
+		m.forgetTry(key, id)
+		m.forgetTry(key, mediaTry(id))
 		return true
 	}
 
-	var tries int
-	if terr := m.store.DB.QueryRow(`
-		insert into bridge_intake_tries (address, message_id, tries, at) values ($1, $2, 1, $3)
-		on conflict (address, message_id) do update set tries = bridge_intake_tries.tries + 1
-		returning tries`,
-		key, id, time.Now().UnixMilli()).Scan(&tries); terr != nil {
+	tries, terr := m.countTry(key, id)
+	if terr != nil {
 		m.log.Errorf("Message %s for %s not written, left for WhatsApp to deliver again: %v (its try not counted: %v)",
 			id, key, err, terr)
 		return false
 	}
-	m.tries.note(key, id, true)
 	if tries < INTAKE_TRIES {
 		m.log.Errorf("Message %s for %s not written (try %d of %d), left for WhatsApp to deliver again: %v",
 			id, key, tries, INTAKE_TRIES, err)
@@ -188,11 +177,36 @@ func (m *Manager) handled(session *Session, evt any) bool {
 		return false
 	}
 	m.log.Errorf("Message %s for %s failed %d times, let go with a gap: %v", id, key, tries, err)
-	if _, err := m.store.DB.Exec(`
-		delete from bridge_intake_tries where address = $1 and message_id = $2`, key, id); err == nil {
-		m.tries.note(key, id, false)
-	}
+	m.forgetTry(key, id)
+	m.forgetTry(key, mediaTry(id))
 	return true
+}
+
+// countTry counts one more try at id, a message's or its file's (mediaTry), and
+// answers how many there have been.
+func (m *Manager) countTry(session, id string) (tries int, err error) {
+	if err := m.store.DB.QueryRow(`
+		insert into bridge_intake_tries (address, message_id, tries, at) values ($1, $2, 1, $3)
+		on conflict (address, message_id) do update set tries = bridge_intake_tries.tries + 1
+		returning tries`,
+		session, id, time.Now().UnixMilli()).Scan(&tries); err != nil {
+		return 0, err
+	}
+	m.tries.note(session, id, true)
+	return tries, nil
+}
+
+// forgetTry forgets the tries counted at id, if there were any.
+func (m *Manager) forgetTry(session, id string) {
+	if !m.tries.failed(session, id) {
+		return
+	}
+	if _, err := m.store.DB.Exec(`
+		delete from bridge_intake_tries where address = $1 and message_id = $2`, session, id); err != nil {
+		m.log.Warnf("Forget the tries of message %s for %s failed: %v", id, session, err)
+		return
+	}
+	m.tries.note(session, id, false)
 }
 
 // ACKED_RETRY is the wait before each try again of an event WhatsApp was told
@@ -581,10 +595,12 @@ func (m *Manager) importOne(ctx context.Context, session *Session, row *pendingH
 		return false, row.unread
 	}
 	history := &events.HistorySync{Notification: &row.notif}
-	if history.Data, err = session.Client.DownloadHistorySync(ctx, &row.notif, true); err != nil {
+	data, release, err := fetchHistory(ctx, session, &row.notif)
+	defer release()
+	if err != nil {
 		return false, err
 	}
-	row.data = history.Data
+	history.Data, row.data = data, data
 	return true, m.handleHistorySync(session, history, row.ask)
 }
 
@@ -676,8 +692,11 @@ func (m *Manager) unwrittenLoss(ctx context.Context, key string) (loss, error) {
 		count    int
 		from, to sql.NullInt64
 	)
+	// a message whose file the process stopped over may have a row for each
 	if err := m.store.DB.QueryRowContext(ctx, `
-		select count(*), min(at), max(at) from bridge_intake_tries where address = $1`, key,
+		select count(*), min(at), max(at) from bridge_intake_tries tried where address = $1
+		and not exists (select 1 from bridge_intake_tries other
+			where other.address = tried.address and tried.message_id = $2 || other.message_id)`, key, mediaTry(""),
 	).Scan(&count, &from, &to); err != nil {
 		return loss{}, err
 	}
@@ -691,7 +710,9 @@ func (m *Manager) unwrittenLoss(ctx context.Context, key string) (loss, error) {
 // importPending fetches and posts the session's kept history syncs until none is
 // left, the session is no longer the bridge's, or one cannot be fetched while the
 // session is offline (its next connection resumes). One that fails INTAKE_TRIES
-// times is let go with a gap of cause "intake".
+// times is let go with a gap of cause "intake". Its try is counted before it is
+// fetched, and taken back when it was none, so a sync the process stops over is
+// let go as well.
 func (m *Manager) importPending(session *Session) {
 	ctx := context.Background()
 	key := session.key().String()
@@ -704,7 +725,16 @@ func (m *Manager) importPending(session *Session) {
 			return
 		}
 
-		fetched, err := m.importOne(ctx, session, row)
+		// one whose last try is counted already never came back from it
+		tried := row.tries < INTAKE_TRIES
+		fetched, err := false, errors.New("the bridge stopped while it imported it")
+		if tried {
+			if cerr := m.countHistoryTries(row, row.tries+1); cerr != nil {
+				m.log.Errorf("Count the try at a history sync for %s failed, left for the next connection: %v", key, cerr)
+				return
+			}
+			fetched, err = m.importOne(ctx, session, row)
+		}
 		if err == nil {
 			if _, err := m.store.DB.Exec(`delete from bridge_history_pending where id = $1`, row.id); err != nil {
 				m.log.Errorf("Drop the history kept for %s failed: %v", key, err)
@@ -720,19 +750,15 @@ func (m *Manager) importPending(session *Session) {
 		}
 		if errors.Is(err, errUnjudged) {
 			// nothing is wrong with the sync: it waits for its rule, uncounted
+			m.uncountHistory(key, row)
 			wait := m.historyWait(0)
 			m.log.Errorf("History sync for %s held back until its rule reads, again in %s: %v", key, wait, err)
 			time.Sleep(wait)
 			continue
 		}
-		if !fetched && row.unread == nil && !session.Client.IsConnected() {
+		if tried && !fetched && row.unread == nil && !session.Client.IsConnected() {
+			m.uncountHistory(key, row)
 			m.log.Warnf("History sync for %s not fetched while offline, on the next connection: %v", key, err)
-			return
-		}
-
-		row.tries++
-		if _, uerr := m.store.DB.Exec(`update bridge_history_pending set tries = $2 where id = $1`, row.id, row.tries); uerr != nil {
-			m.log.Errorf("History sync for %s failed (%v), and counting it: %v", key, err, uerr)
 			return
 		}
 		if row.tries < INTAKE_TRIES {
@@ -744,6 +770,7 @@ func (m *Manager) importPending(session *Session) {
 
 		if gerr := m.writeGap(session, m.historyLoss(session, row)); gerr != nil {
 			m.log.Errorf("History sync for %s failed %d times, and its gap with it: %v", key, row.tries, gerr)
+			m.uncountHistory(key, row) // kept, for another try once the store takes writes
 			return
 		}
 		m.log.Errorf("History sync for %s failed %d times, let go with a gap: %v", key, row.tries, err)
@@ -751,5 +778,22 @@ func (m *Manager) importPending(session *Session) {
 			m.log.Errorf("Drop the history kept for %s failed: %v", key, err)
 			return
 		}
+	}
+}
+
+// countHistoryTries writes how many times a kept history sync was tried.
+func (m *Manager) countHistoryTries(row *pendingHistory, tries int) error {
+	if _, err := m.store.DB.Exec(`update bridge_history_pending set tries = $2 where id = $1`, row.id, tries); err != nil {
+		return err
+	}
+	row.tries = tries
+	return nil
+}
+
+// uncountHistory takes back the last try at a kept history sync, which was none:
+// one it cannot take back is one try fewer.
+func (m *Manager) uncountHistory(key string, row *pendingHistory) {
+	if err := m.countHistoryTries(row, row.tries-1); err != nil {
+		m.log.Warnf("Take back the try at a history sync for %s failed: %v", key, err)
 	}
 }

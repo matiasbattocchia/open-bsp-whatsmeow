@@ -86,7 +86,7 @@ arm automation, while a room line informs and wakes nobody.
 |---|---|---|---|
 | Text (`conversation`, `extendedTextMessage`; a press on a bot's button reads as its option) | sends `text` | stored | stored |
 | Image, audio, video, video note (`ptvMessage`, a video), an instant photo or video (`instantImageMessage`, `instantVideoMessage`), document, sticker | sends `file`, bytes through `/media` | stored | stored |
-| A medium whose bytes did not land (failed download or upload, one gone from the CDN; every medium in a pairing's history) | sends `media_placeholder`, the reason in `status` | stored | stored |
+| A medium whose bytes did not land (failed download or upload, one gone from the CDN, one too large; every medium in a pairing's history) | sends `media_placeholder`, the reason in `status` | stored | stored |
 | Reaction (`reactionMessage`, `encReactionMessage`) | sends `reaction`, `re_message_id` its target | stored | stored |
 | Location | sends `location` | stored | stored |
 | Contact cards | sends `contacts` | stored | stored |

@@ -7,6 +7,7 @@ require (
 	github.com/googleapis/gax-go/v2 v2.27.1
 	github.com/jackc/pgx/v5 v5.10.0
 	go.mau.fi/whatsmeow v0.0.0-20261130232652-189ca997a8a8
+	golang.org/x/sync v0.25.0
 	golang.org/x/text v0.45.0
 	google.golang.org/protobuf v1.36.12
 	modernc.org/sqlite v1.56.0
@@ -54,7 +55,6 @@ require (
 	golang.org/x/exp v0.0.0-20261113113407-e3970619a1a4 // indirect
 	golang.org/x/net v0.65.0 // indirect
 	golang.org/x/oauth2 v0.38.0 // indirect
-	golang.org/x/sync v0.25.0 // indirect
 	golang.org/x/sys v0.51.0 // indirect
 	golang.org/x/time v0.16.0 // indirect
 	google.golang.org/api v0.319.0 // indirect

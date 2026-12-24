@@ -34,6 +34,13 @@ open-bsp-whatsmeow ─►  whatsapp-web-webhook     (inbound messages)   │
   session's window (12 hours unless it or `WINDOW_HOURS` says otherwise) and a
   500 for 5 minutes; a 4xx is the receiver's final answer and is dropped. What
   the window drops, a `gap` word says. A restart resumes every lane.
+- **Files fit in memory** — the files being carried at once, over every session,
+  take 256 MB at most, and one that does not fit waits for its turn. One its
+  sender declares over the limit (50 MB for a pull session, 100 MB for a push
+  one) is not downloaded, and none is read past it whatever it declared: its
+  message arrives as a `media_placeholder` with the reason, as does one whose
+  file stopped the process three times. Under a memory limit, give the bridge
+  1 GB.
 - **No Supabase credentials** — the bridge only holds the shared
   `BRIDGE_TOKEN` and talks to the three edge functions over HTTP.
 - **One replica by design** — a WhatsApp session is a single WebSocket.

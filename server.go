@@ -907,6 +907,15 @@ func buildMediaMessage(r *http.Request, session *Session, chat types.JID, req di
 		return nil, status, fmt.Errorf("fetch media: storage responded %d", resp.StatusCode)
 	}
 
+	size := resp.ContentLength
+	if size < 0 || size > maxSize {
+		size = maxSize
+	}
+	release, err := holdMedia(r.Context(), size)
+	if err != nil {
+		return nil, http.StatusServiceUnavailable, fmt.Errorf("read media: %w", err)
+	}
+	defer release()
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxSize+1))
 	if err != nil {
 		return nil, http.StatusServiceUnavailable, fmt.Errorf("read media: %w", err)
@@ -1388,6 +1397,16 @@ func (s *Server) handleMedium(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	size, err := s.manager.stream.MediumSize(r.Context(), key, r.PathValue("id"))
+	if err != nil {
+		apiError(w, r, http.StatusInternalServerError, "", err.Error(), nil)
+		return
+	}
+	release, err := holdMedia(r.Context(), size)
+	if err != nil {
+		return // the reader is gone
+	}
+	defer release()
 	medium, err := s.manager.stream.Medium(r.Context(), key, r.PathValue("id"))
 	if err != nil {
 		apiError(w, r, http.StatusInternalServerError, "", err.Error(), nil)
@@ -1401,7 +1420,20 @@ func (s *Server) handleMedium(w http.ResponseWriter, r *http.Request) {
 	if medium.Name != "" {
 		w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": medium.Name}))
 	}
+	defer boundReader(w)()
 	http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(medium.Data))
+}
+
+// FILE_READ_TIMEOUT is how long a reader may take over one file.
+const FILE_READ_TIMEOUT = 10 * time.Minute
+
+// boundReader gives w's reader FILE_READ_TIMEOUT for the file it is answered: its
+// bytes are held until the reader has them, so one that stops reading is let go,
+// and the file is there for its next try. It answers what lifts the bound.
+func boundReader(w http.ResponseWriter) (lift func()) {
+	answer := http.NewResponseController(w)
+	_ = answer.SetWriteDeadline(time.Now().Add(FILE_READ_TIMEOUT))
+	return func() { _ = answer.SetWriteDeadline(time.Time{}) }
 }
 
 // handleSessionStatus answers a session in contract 2's shape, which carries

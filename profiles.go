@@ -414,6 +414,11 @@ func (m *Manager) pictureOf(ctx context.Context, session *Session, person queued
 	if fetch == nil {
 		fetch = fetchPicture
 	}
+	release, err := holdMedia(ctx, PICTURE_MAX)
+	if err != nil {
+		return ""
+	}
+	defer release()
 	data, mime, err := fetch(ctx, session, person.jid)
 	if err != nil {
 		m.log.Warnf("Fetch picture of %s for %s failed: %v", person.address, session.Address, err)
@@ -444,7 +449,7 @@ func fetchPicture(ctx context.Context, session *Session, jid types.JID) ([]byte,
 }
 
 // downloadPicture fetches a picture's bytes off the link WhatsApp answered for
-// it, and their type.
+// it, at most PICTURE_MAX, and their type.
 func downloadPicture(ctx context.Context, link string) ([]byte, string, error) {
 	ctx, cancel := context.WithTimeout(ctx, PICTURE_TIMEOUT)
 	defer cancel()
@@ -460,9 +465,12 @@ func downloadPicture(ctx context.Context, link string) ([]byte, string, error) {
 	if resp.StatusCode != http.StatusOK {
 		return nil, "", fmt.Errorf("picture responded %d", resp.StatusCode)
 	}
-	data, err := io.ReadAll(resp.Body)
+	data, err := io.ReadAll(io.LimitReader(resp.Body, PICTURE_MAX+1))
 	if err != nil {
 		return nil, "", err
+	}
+	if len(data) > PICTURE_MAX {
+		return nil, "", fmt.Errorf("a picture of more than the %d bytes read of one", PICTURE_MAX)
 	}
 	mime := resp.Header.Get("Content-Type")
 	if mime == "" {

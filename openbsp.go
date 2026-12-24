@@ -490,6 +490,7 @@ func (o *OpenBSP) UploadPicture(session *Session, name, mimeType string, data []
 // upload posts bytes to /media, in folder when one is named.
 func (o *OpenBSP) upload(organizationAddress, name, mimeType string, data []byte, folder string) (string, error) {
 	var body bytes.Buffer
+	body.Grow(len(data) + 4<<10) // whole at once: grown by the fields after the bytes, it would hold them twice more
 	form := multipart.NewWriter(&body)
 
 	filename := name

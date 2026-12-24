@@ -548,6 +548,7 @@ type inboundMedia struct {
 	mime    string
 	name    string
 	caption string
+	size    uint64 // as its sender declares it
 	source  whatsmeow.DownloadableMessage
 }
 
@@ -555,31 +556,31 @@ func inboundMediaInfo(msg *waE2E.Message) *inboundMedia {
 	switch {
 	case msg.GetImageMessage() != nil:
 		img := msg.GetImageMessage()
-		return &inboundMedia{kind: "image", mime: img.GetMimetype(), caption: img.GetCaption(), source: img}
+		return &inboundMedia{kind: "image", mime: img.GetMimetype(), caption: img.GetCaption(), size: img.GetFileLength(), source: img}
 	case msg.GetInstantImageMessage() != nil:
 		// an instant photo: a photo to every reader
 		img := msg.GetInstantImageMessage()
-		return &inboundMedia{kind: "image", mime: img.GetMimetype(), caption: img.GetCaption(), source: img}
+		return &inboundMedia{kind: "image", mime: img.GetMimetype(), caption: img.GetCaption(), size: img.GetFileLength(), source: img}
 	case msg.GetAudioMessage() != nil:
 		aud := msg.GetAudioMessage()
-		return &inboundMedia{kind: "audio", mime: aud.GetMimetype(), source: aud}
+		return &inboundMedia{kind: "audio", mime: aud.GetMimetype(), size: aud.GetFileLength(), source: aud}
 	case msg.GetVideoMessage() != nil:
 		vid := msg.GetVideoMessage()
-		return &inboundMedia{kind: "video", mime: vid.GetMimetype(), caption: vid.GetCaption(), source: vid}
+		return &inboundMedia{kind: "video", mime: vid.GetMimetype(), caption: vid.GetCaption(), size: vid.GetFileLength(), source: vid}
 	case msg.GetPtvMessage() != nil:
 		// a video note, the round video recorded in the chat: a video to every reader
 		ptv := msg.GetPtvMessage()
-		return &inboundMedia{kind: "video", mime: ptv.GetMimetype(), caption: ptv.GetCaption(), source: ptv}
+		return &inboundMedia{kind: "video", mime: ptv.GetMimetype(), caption: ptv.GetCaption(), size: ptv.GetFileLength(), source: ptv}
 	case msg.GetInstantVideoMessage() != nil:
 		// an instant video: a video to every reader
 		vid := msg.GetInstantVideoMessage()
-		return &inboundMedia{kind: "video", mime: vid.GetMimetype(), caption: vid.GetCaption(), source: vid}
+		return &inboundMedia{kind: "video", mime: vid.GetMimetype(), caption: vid.GetCaption(), size: vid.GetFileLength(), source: vid}
 	case msg.GetDocumentMessage() != nil:
 		doc := msg.GetDocumentMessage()
-		return &inboundMedia{kind: "document", mime: doc.GetMimetype(), name: doc.GetFileName(), caption: doc.GetCaption(), source: doc}
+		return &inboundMedia{kind: "document", mime: doc.GetMimetype(), name: doc.GetFileName(), caption: doc.GetCaption(), size: doc.GetFileLength(), source: doc}
 	case msg.GetStickerMessage() != nil:
 		stk := msg.GetStickerMessage()
-		return &inboundMedia{kind: "sticker", mime: stk.GetMimetype(), source: stk}
+		return &inboundMedia{kind: "sticker", mime: stk.GetMimetype(), size: stk.GetFileLength(), source: stk}
 	}
 	return nil
 }
@@ -939,14 +940,9 @@ func (m *Manager) buildContent(session *Session, evt *events.Message, downloadMe
 		return placeholder, errMediaNotImported
 	}
 
-	data, err := m.wireOf(session).Download(context.Background(), media.source)
+	uri, size, err := m.carryMedium(session, evt.Info.ID, media)
 	if err != nil {
-		return placeholder, fmt.Errorf("download media: %w", err)
-	}
-
-	uri, err := session.receiver.UploadMedia(session, media.name, media.mime, data)
-	if err != nil {
-		return placeholder, fmt.Errorf("store media: %w", err)
+		return placeholder, err
 	}
 
 	return &MessageContent{
@@ -958,7 +954,7 @@ func (m *Manager) buildContent(session *Session, evt *events.Message, downloadMe
 			MimeType: media.mime,
 			Name:     media.name,
 			URI:      uri,
-			Size:     int64(len(data)),
+			Size:     size,
 		},
 		Mentions: captionMentions,
 	}, nil
@@ -1319,6 +1315,9 @@ func (m *Manager) handleMessage(session *Session, evt *events.Message) error {
 	}
 
 	content, mediaErr := m.buildContent(session, evt, true)
+	if errors.Is(mediaErr, errUncounted) {
+		return mediaErr
+	}
 	if content == nil {
 		// Something was said that the bridge cannot read: the consumer hears that,
 		// and what kind of thing it was, instead of silence.

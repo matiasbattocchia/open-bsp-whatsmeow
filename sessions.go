@@ -656,12 +656,13 @@ func (m *Manager) watchForResume() {
 // asked of the account's own phone too, whose copy arrives as the message itself.
 // A decrypted message waits in whatsmeow's buffer until the handler reports it
 // written (intake.go), and a history sync's blob is fetched by the bridge, from
-// the notification it kept.
+// the notification it kept. No file is read past its limit (media.go).
 func newClient(device *store.Device, log waLog.Logger) *whatsmeow.Client {
 	client := whatsmeow.NewClient(device, log)
 	client.AutomaticMessageRerequestFromPhone = true
 	client.EnableDecryptedEventBuffer = true
 	client.ManualHistorySyncDownload = true
+	client.SetMediaHTTPClient(newMediaHTTP())
 	return client
 }
 

@@ -272,6 +272,11 @@ func (s *Server) handlePersonPicture(w http.ResponseWriter, r *http.Request) {
 		callFailed(w, r, err)
 		return
 	}
+	release, err := holdMedia(r.Context(), PICTURE_MAX)
+	if err != nil {
+		return // the reader is gone
+	}
+	defer release()
 	data, mimeType, err := downloadPicture(r.Context(), info.URL)
 	if err != nil {
 		apiError(w, r, http.StatusServiceUnavailable, "", "picture: "+err.Error(), nil)
@@ -279,6 +284,7 @@ func (s *Server) handlePersonPicture(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", mimeType)
 	w.Header().Set("Picture-Id", info.ID)
+	defer boundReader(w)()
 	_, _ = w.Write(data)
 }
 

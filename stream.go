@@ -404,6 +404,19 @@ func (s *Stream) Medium(ctx context.Context, session, id string) (*StreamMedium,
 	return &medium, nil
 }
 
+// MediumSize is the size of the medium kept under id for session, read without
+// its bytes; 0 once it is gone.
+func (s *Stream) MediumSize(ctx context.Context, session, id string) (size int64, err error) {
+	err = s.db.QueryRowContext(ctx, `
+		select length(data) from bridge_stream_media where id = $1 and address = $2`,
+		id, session,
+	).Scan(&size)
+	if err == sql.ErrNoRows {
+		return 0, nil
+	}
+	return size, err
+}
+
 // sweep drops every item owed past its session's window, and says so in that
 // session's stream with a gap; then every medium no item holds any more: one
 // whose item went, or one no item came to name within the window.
