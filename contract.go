@@ -18,7 +18,7 @@ const (
 	contractHeader = "Bridge-Contract"
 	// What every response says: the highest contract the bridge serves.
 	contractServed = "2.0"
-	bridgeVersion  = "0.4.0"
+	bridgeVersion  = "0.4.1"
 )
 
 // contractsServed are the majors a request may name.

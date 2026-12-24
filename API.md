@@ -87,7 +87,7 @@ The two declarations:
 {
   "contract": "2.0",
   "platform": "whatsapp",
-  "bridge": "open-bsp-whatsmeow/0.4.0",
+  "bridge": "open-bsp-whatsmeow/0.4.1",
   "delivery": ["push", "pull"],
   "pairing": {"methods": ["qr", "phone"], "steps": []},
   "window": {"default_hours": 12, "max_hours": 168},
