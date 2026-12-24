@@ -51,9 +51,11 @@ open-bsp-whatsmeow ─►  whatsapp-web-webhook     (inbound messages)   │
   one that comes has all the time it takes. A push receiver that takes nothing
   for 30 seconds is let go, and so is a consumer that reads nothing for 10. A
   receiver that is slow and takes the file has up to 5 minutes for it. One
-  receiver has half the room at most, so the others' files up to 50 MB go on;
-  two slow ones at once, with 100 MB each, hold up every session's files over
-  4 MB until they are through. Messages and smaller files go on.
+  receiver has half the room at most, so beside a slow one the others' files up
+  to 50 MB go on, until one over 50 MB is next: it may not fit before the slow
+  receiver is through, and every session's files over 4 MB wait behind it, as
+  they do behind two slow receivers with 100 MB each. Messages and smaller files
+  go on.
 - **No Supabase credentials** — the bridge only holds the shared
   `BRIDGE_TOKEN` and talks to the three edge functions over HTTP.
 - **One replica by design** — a WhatsApp session is a single WebSocket.
