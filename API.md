@@ -387,7 +387,10 @@ the session's stream.
 - `after` is the `cursor` the last read answered: everything through it is
   acknowledged and leaves the bridge, its media too. Absent or `""`, nothing
   is, and the read starts at the oldest item still owed. A cursor is opaque:
-  send back what was answered.
+  send back what was answered. One above the highest the session was ever
+  answered (the bridge's store was put back to an earlier day) acknowledges
+  nothing either: the read starts at the oldest item owed, and a consumer goes
+  on from the cursors of what it is answered.
 - Items come oldest first, at most `limit` (default 20, at most 100). An item's
   `cursor` acknowledges through it; the answer's `cursor` is the last item's, or
   `after` when none came, and is the next `after`.

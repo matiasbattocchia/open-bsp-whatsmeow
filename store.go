@@ -183,8 +183,10 @@ func finishOpen(ctx context.Context, db *sql.DB, dialect string, log waLog.Logge
 	}
 
 	// A pull session's items and the media they name, until its consumer reads
-	// them (see Stream). An item's id is its place in the stream, and neither
-	// engine hands an id out twice, so a cursor never passes an item unseen.
+	// them (see Stream), and the highest cursor the consumer was given. An item's
+	// id is its place in the stream, and neither engine hands an id out twice, so
+	// a cursor this store gave never passes an item unseen, and one above the
+	// highest it gave is another store's.
 	for _, statement := range []string{
 		`create table if not exists bridge_stream (
 			id        ` + identity + `,
@@ -204,6 +206,10 @@ func finishOpen(ctx context.Context, db *sql.DB, dialect string, log waLog.Logge
 			stored_at bigint not null
 		)`,
 		`create index if not exists bridge_stream_media_item on bridge_stream_media (address, item)`,
+		`create table if not exists bridge_stream_read (
+			address text primary key,
+			handed  bigint not null
+		)`,
 	} {
 		if _, err := db.ExecContext(ctx, statement); err != nil {
 			return nil, fmt.Errorf("create bridge_stream: %w", err)

@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	waLog "go.mau.fi/whatsmeow/util/log"
@@ -66,6 +67,8 @@ type streamLane struct {
 	write sync.Mutex
 	// Closed when an item lands, and replaced: whoever waits on it wakes.
 	landed chan struct{}
+	// The last cursor of its reader's that the stream never handed out.
+	refused atomic.Int64
 }
 
 // What an item is: a webhook batch (the body of POST /whatsapp-web-webhook) or a
@@ -268,9 +271,12 @@ func streamCursor(raw string) (int64, error) {
 // Read acknowledges session's items through after, deleting them and their
 // media, and answers the oldest that follow, at most limit. With none to answer
 // it waits up to wait for one to land, and answers what came; nothing, once the
-// wait is over or the reader is gone.
+// wait is over or the reader is gone. A cursor the stream never handed out
+// acknowledges nothing, and the read starts at the oldest item still owed: its
+// answer carries the cursors to go on from.
 func (s *Stream) Read(ctx context.Context, session string, after int64, limit int, wait time.Duration) ([]StreamItem, error) {
-	if err := s.acknowledge(ctx, session, after); err != nil {
+	after, err := s.acknowledge(ctx, session, after)
+	if err != nil {
 		return nil, err
 	}
 
@@ -282,7 +288,10 @@ func (s *Stream) Read(ctx context.Context, session string, after int64, limit in
 	}
 	for {
 		landed := s.landed(session)
-		items, err := s.items(ctx, session, after, limit)
+		items, last, err := s.items(ctx, session, after, limit)
+		if err == nil && len(items) > 0 {
+			s.handOut(context.WithoutCancel(ctx), session, last)
+		}
 		if err != nil || len(items) > 0 || expired == nil {
 			return items, err
 		}
@@ -296,50 +305,95 @@ func (s *Stream) Read(ctx context.Context, session string, after int64, limit in
 	}
 }
 
-// acknowledge deletes session's items through after, and the media they named.
-func (s *Stream) acknowledge(ctx context.Context, session string, after int64) error {
-	if after <= 0 {
-		return nil
-	}
+// handOut keeps last as the highest cursor session's reader was given, before it
+// is given it. One that is not kept is refused when it comes back, and what it
+// passed is read again: twice, never lost.
+func (s *Stream) handOut(ctx context.Context, session string, last int64) {
 	if _, err := s.db.ExecContext(ctx, `
-		delete from bridge_stream_media where address = $1 and item <= $2`,
-		session, after,
+		insert into bridge_stream_read (address, handed) values ($1, $2)
+		on conflict (address) do update set handed = excluded.handed
+		where bridge_stream_read.handed < excluded.handed`,
+		session, last,
 	); err != nil {
-		return err
+		s.log.Errorf("Keep the cursor %d handed out for %s failed: %v", last, session, err)
 	}
-	_, err := s.db.ExecContext(ctx, `
-		delete from bridge_stream where address = $1 and id <= $2`,
-		session, after,
-	)
-	return err
 }
 
-func (s *Stream) items(ctx context.Context, session string, after int64, limit int) ([]StreamItem, error) {
+// handed is the highest cursor session's reader was given. A stream no bridge kept
+// one for (v0.4.0 kept none) says the newest item it holds: ids grow, so a
+// cursor past that one was handed out by no stream still holding it.
+func handed(ctx context.Context, tx *sql.Tx, session string) (highest int64, err error) {
+	err = tx.QueryRowContext(ctx, `
+		select handed from bridge_stream_read where address = $1`, session).Scan(&highest)
+	if err == sql.ErrNoRows {
+		err = tx.QueryRowContext(ctx, `
+			select coalesce(max(id), 0) from bridge_stream where address = $1`, session).Scan(&highest)
+	}
+	return highest, err
+}
+
+// acknowledge deletes session's items through after with the media they named, in
+// one transaction, and answers where the read starts: after, or the start of the
+// stream for a cursor above the highest handed out. Such a cursor is another
+// store's (this one was put back to an earlier day, or began again under a reader
+// that did not), and what is owed below it was never read.
+func (s *Stream) acknowledge(ctx context.Context, session string, after int64) (from int64, err error) {
+	if after <= 0 {
+		return 0, nil
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+
+	highest, err := handed(ctx, tx, session)
+	if err != nil {
+		return 0, err
+	}
+	if after > highest {
+		if highest > 0 && s.lane(session).refused.Swap(after) != after { // said once, not at every read
+			s.log.Warnf("The cursor %d of %s is above %d, the highest its stream handed out: nothing acknowledged, reading from the oldest item owed",
+				after, session, highest)
+		}
+		return 0, nil
+	}
+	for _, query := range []string{
+		`delete from bridge_stream_media where address = $1 and item <= $2`,
+		`delete from bridge_stream where address = $1 and id <= $2`,
+	} {
+		if _, err := tx.ExecContext(ctx, query, session, after); err != nil {
+			return 0, err
+		}
+	}
+	return after, tx.Commit()
+}
+
+// items reads session's oldest items after a cursor, and the id of the last.
+func (s *Stream) items(ctx context.Context, session string, after int64, limit int) (items []StreamItem, last int64, err error) {
 	rows, err := s.db.QueryContext(ctx, `
 		select id, kind, payload from bridge_stream
 		where address = $1 and id > $2 order by id limit $3`,
 		session, after, limit,
 	)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	defer rows.Close()
 
-	var items []StreamItem
 	for rows.Next() {
 		var (
-			id      int64
 			item    StreamItem
 			payload string
 		)
-		if err := rows.Scan(&id, &item.Type, &payload); err != nil {
-			return nil, err
+		if err := rows.Scan(&last, &item.Type, &payload); err != nil {
+			return nil, 0, err
 		}
-		item.Cursor = strconv.FormatInt(id, 10)
+		item.Cursor = strconv.FormatInt(last, 10)
 		item.Body = json.RawMessage(payload)
 		items = append(items, item)
 	}
-	return items, rows.Err()
+	return items, last, rows.Err()
 }
 
 // Holds answers whether session's stream still has anything to read.
@@ -467,6 +521,16 @@ func (s *Stream) sweep() {
 	}
 	if n, _ := dropped.RowsAffected(); n > 0 {
 		s.log.Warnf("Dropped %d stream medium(s) no item holds", n)
+	}
+
+	// and how far a stream was read, once it is read to its end and its session gone
+	if _, err := s.db.ExecContext(ctx, `
+		delete from bridge_stream_read
+		where not exists (select 1 from bridge_stream where bridge_stream.address = bridge_stream_read.address)
+		and not exists (select 1 from bridge_sessions
+			where bridge_sessions.address || '@' || bridge_sessions.organization_id = bridge_stream_read.address)`,
+	); err != nil {
+		s.log.Errorf("Forget the streams read to their end failed: %v", err)
 	}
 }
 

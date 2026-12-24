@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -120,6 +121,162 @@ func TestAReadAcknowledgesThroughItsCursor(t *testing.T) {
 	}
 	if theirs := readStream(t, restarted, "5491199999999@org", "", 0); len(theirs) != 1 {
 		t.Errorf("another session's stream was touched: %+v", theirs)
+	}
+}
+
+// A cursor above the highest the stream handed out acknowledges nothing, and the
+// read answers the oldest item owed, so a reader that only sends back the last
+// cursor it was given goes on from there by itself. Catches a store put back to an
+// earlier day under a reader that was not: its cursor deleted every item it had
+// not read, until the ids passed it.
+func TestACursorTheStreamNeverHandedOutAcknowledgesNothing(t *testing.T) {
+	eachEngine(t, testCursorNeverHandedOut)
+}
+
+func testCursorNeverHandedOut(t *testing.T, newStore func() string) {
+	m, session := pullHarness(t)
+	m.store = openStore(t, newStore())
+	m.stream = NewStream(m.store.DB, waLog.Noop)
+	session.receiver = m.stream
+	server := httptest.NewServer((&Server{cfg: &Config{BridgeToken: "t"}, manager: m, log: waLog.Noop}).routes())
+	defer server.Close()
+	key := session.key().String()
+	pull := func(after string, wait float64) pullAnswer {
+		t.Helper()
+		resp, data := contractCall(t, server, http.MethodPost, "/sessions/"+key+"/pull", "2",
+			fmt.Sprintf(`{"after": %q, "wait": %g}`, after, wait))
+		var answer pullAnswer
+		if err := json.Unmarshal(data, &answer); err != nil || resp.StatusCode != http.StatusOK {
+			t.Fatalf("pull after %s: %d %s", after, resp.StatusCode, data)
+		}
+		return answer
+	}
+	uri, err := m.stream.UploadMedia(session, "foto.jpg", "image/jpeg", []byte("jpeg"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, payload := range []string{`{"uri":"` + uri + `"}`, `{}`, `{}`} {
+		if err := m.stream.Append(key, itemBatch, []byte(payload)); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// a cursor of another day, with nothing handed out yet: at every read
+	for range 2 {
+		if got := pull("5321", 0).Items; len(got) != 3 {
+			t.Fatalf("a cursor never handed out left %d items to read, want the 3 owed", len(got))
+		}
+	}
+	first := pull("", 0).Items
+	if resp, _ := contractCall(t, server, http.MethodGet, "/sessions/"+key+"/"+uri, "2", ""); resp.StatusCode != http.StatusOK {
+		t.Errorf("the medium of an item not read: %d", resp.StatusCode)
+	}
+
+	// the cursors it was answered are its own: they acknowledge
+	if got := pull(first[2].Cursor, 0).Items; len(got) != 0 {
+		t.Fatalf("read through the last: %+v", got)
+	}
+
+	// with nothing owed, the item that lands reaches a reader that waits with it
+	go func() {
+		time.Sleep(50 * time.Millisecond)
+		_ = m.stream.Append(key, itemBatch, []byte(`{}`))
+	}()
+	landed := pull("5321", 10).Items
+	if len(landed) != 1 {
+		t.Fatalf("an item landing while the reader waited with that cursor: %+v", landed)
+	}
+
+	// kept and not handed out, a cursor between them is no better: this store
+	// drew the id again, for another item
+	for range 2 {
+		if err := m.stream.Append(key, itemBatch, []byte(`{}`)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	last, _ := streamCursor(landed[0].Cursor)
+	restarted := NewStream(m.store.DB, waLog.Noop) // and a restart does not forget what was handed out
+	if got := readStream(t, restarted, key, fmt.Sprint(last+1), 0); len(got) != 3 {
+		t.Errorf("an item kept and never handed out was acknowledged: %d of 3 left", len(got))
+	}
+}
+
+// A stream v0.4.0 answered from has no record of what it handed out: the reader's
+// cursor acknowledges all the same, and one above everything kept does not. A
+// record left behind by a v0.4.0 put back in between only answers items twice.
+func TestAStreamReadByV040GoesOn(t *testing.T) {
+	m, session := pullHarness(t)
+	key := session.key().String()
+	for range 3 {
+		_ = m.stream.Append(key, itemBatch, []byte(`{}`))
+	}
+	owed := readStream(t, m.stream, key, "", 0)
+	forget := func() {
+		if _, err := m.store.DB.Exec(`delete from bridge_stream_read`); err != nil {
+			t.Fatal(err)
+		}
+	}
+	forget()
+	if got := readStream(t, m.stream, key, "5321", 0); len(got) != 3 {
+		t.Fatalf("a cursor above every item kept left %d of 3", len(got))
+	}
+	forget()
+	if got := readStream(t, m.stream, key, owed[1].Cursor, 0); len(got) != 1 {
+		t.Fatalf("the cursor v0.4.0 handed out left %d items, want the third alone", len(got))
+	}
+
+	_ = m.stream.Append(key, itemBatch, []byte(`{}`))
+	if _, err := m.store.DB.Exec(`update bridge_stream_read set handed = 1`); err != nil {
+		t.Fatal(err)
+	}
+	again := readStream(t, m.stream, key, owed[2].Cursor, 0)
+	if len(again) != 2 {
+		t.Fatalf("a cursor v0.4.0 handed out above the record: %d items, want the 2 kept", len(again))
+	}
+	if got := readStream(t, m.stream, key, again[1].Cursor, 0); len(got) != 0 {
+		t.Errorf("the reader does not go on from what it was answered: %+v", got)
+	}
+}
+
+// An item and its media are acknowledged together or not at all. Catches the media
+// deleted first and the item kept, a file part whose bytes answer 404.
+func TestAnItemNotAcknowledgedKeepsItsMedia(t *testing.T) {
+	m, session := pullHarness(t)
+	key := session.key().String()
+	uri, _ := session.receiver.UploadMedia(session, "foto.jpg", "image/jpeg", []byte("jpeg"))
+	_ = m.stream.Append(key, itemBatch, []byte(`{"uri":"`+uri+`"}`))
+	item := readStream(t, m.stream, key, "", 0)[0]
+	if _, err := m.store.DB.Exec(`create trigger refuse before delete on bridge_stream
+		begin select raise(abort, 'refused'); end`); err != nil {
+		t.Fatal(err)
+	}
+	last, _ := streamCursor(item.Cursor)
+	if _, err := m.stream.Read(context.Background(), key, last, 1, 0); err == nil {
+		t.Fatal("an acknowledgement the store refused was taken")
+	}
+	if medium, err := m.stream.Medium(context.Background(), key, strings.TrimPrefix(uri, "media/")); err != nil || medium == nil {
+		t.Errorf("the item is still owed and its medium is gone (%v)", err)
+	}
+}
+
+// How far a stream was read is forgotten with the stream: once it holds nothing
+// and no session feeds it.
+func TestHowFarAStreamWasReadGoesWithIt(t *testing.T) {
+	m, session, mapping := intakeHarness(t)
+	key := session.key().String()
+	_ = m.stream.Append(key, itemBatch, []byte(`{}`))
+	item := readStream(t, m.stream, key, "", 0)[0]
+	readStream(t, m.stream, key, item.Cursor, 0)
+	m.stream.sweep()
+	if kept := rows(t, m, "bridge_stream_read"); len(kept) != 1 {
+		t.Fatalf("a session's stream read to its end forgot how far: %v", kept)
+	}
+	if err := m.store.ForgetAccount(context.Background(), mapping.DeviceJID, session.key()); err != nil {
+		t.Fatal(err)
+	}
+	m.stream.sweep()
+	if kept := rows(t, m, "bridge_stream_read"); len(kept) != 0 {
+		t.Errorf("a stream with no session is remembered: %v", kept)
 	}
 }
 
