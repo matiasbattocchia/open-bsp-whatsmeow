@@ -416,6 +416,8 @@ type Manager struct {
 	// how often a locked session's keys are tried, zero KEYS_RETRY (devices.go).
 	connect   func(*Session) error
 	keysRetry time.Duration
+	// How long a device no session holds is given to log out, zero UNLINK_WAIT.
+	unlinkWait time.Duration
 	// How long a session resumed at start waits before it is dialled, nil a draw
 	// under START_JITTER (startJitter).
 	jitter func() time.Duration
@@ -1092,7 +1094,7 @@ func (m *Manager) completePairing(session *Session, ownJID types.JID) {
 		go func() {
 			// WhatsApp ends the pairing's connection for the device's own, the one
 			// that can log it out
-			session.Client.WaitForConnection(UNLINK_WAIT)
+			session.Client.WaitForConnection(m.unlinkWithin())
 			m.unlink(session)
 		}()
 		return
@@ -1174,6 +1176,13 @@ func (m *Manager) savePairing(ctx context.Context, mapping SessionMapping, repla
 // UNLINK_WAIT is how long a replaced session's device is given to log out.
 const UNLINK_WAIT = 30 * time.Second
 
+func (m *Manager) unlinkWithin() time.Duration {
+	if m.unlinkWait > 0 {
+		return m.unlinkWait
+	}
+	return UNLINK_WAIT
+}
+
 // replace ends the session its owner's new pairing of the number took the place of
 // (retired), before the new one says it is connected. Its client is heard no more, and
 // its device is logged out, so the phone lists the new device alone. What the bridge
@@ -1243,7 +1252,7 @@ func (m *Manager) forgetLocked(ctx context.Context, old *Session) {
 // not bring it back, and the phone lists it until WhatsApp retires it or the person
 // removes it.
 func (m *Manager) unlink(session *Session) {
-	ctx, cancel := context.WithTimeout(context.Background(), UNLINK_WAIT)
+	ctx, cancel := context.WithTimeout(context.Background(), m.unlinkWithin())
 	defer cancel()
 	err := session.Client.Logout(ctx)
 	if err == nil {
@@ -1252,7 +1261,7 @@ func (m *Manager) unlink(session *Session) {
 	device := session.Client.Store
 	m.log.Warnf("Log out the device %s, which no session of ours holds, failed, dropping it here only: %v", device.ID, err)
 	session.Client.Disconnect()
-	if err := device.Delete(ctx); err != nil {
+	if err := device.Delete(context.Background()); err != nil { // the logout may have taken all the time there was
 		m.log.Errorf("Drop the device %s failed: %v", device.ID, err)
 	}
 }

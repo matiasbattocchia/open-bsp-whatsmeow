@@ -41,9 +41,10 @@ func sealedPairing(t *testing.T, m *Manager, owner string, n uint16, rule *filte
 // A pairing the store will not take fails, and says so: nobody hears connected, and
 // the session its owner had goes on as it was, its mapping, its rule and its device
 // with it, now and after a restart. Once the store takes it, a pairing replaces that
-// one. Catches the old session's mapping dropped before the new one's was written,
-// and the failure only logged: the consumer heard connected, and the next start had
-// neither session.
+// one. The device of the refused one is unlinked, and does not stay in the store.
+// Catches the old session's mapping dropped before the new one's was written, and the
+// failure only logged: the consumer heard connected, and the next start had neither
+// session.
 func TestAPairingTheStoreRefusesLeavesTheSessionItsOwnerHad(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
@@ -52,6 +53,7 @@ func TestAPairingTheStoreRefusesLeavesTheSessionItsOwnerHad(t *testing.T) {
 	keys := pairedSealed(t, path, sealer, "org")
 	m, _ := startedBridge(t, path, sealer, time.Hour)
 	m.ackedRetry = []time.Duration{time.Millisecond}
+	m.unlinkWait = time.Nanosecond // WhatsApp does not answer in time
 	key := sessionKey{owner: "org", address: sealedNumber}
 	old := m.Get(key)
 	if err := m.store.SaveFilter(ctx, key.String(), ruleOf(t, `{"revision": "r1", "mode": "none"}`), nil); err != nil {
@@ -76,6 +78,12 @@ func TestAPairingTheStoreRefusesLeavesTheSessionItsOwnerHad(t *testing.T) {
 	}
 	if got := storedRevision(t, m.store, key.String()); got != "r1" {
 		t.Errorf("the session's rule is %q, want r1", got)
+	}
+
+	for deadline := time.Now().Add(5 * time.Second); len(rows(t, m, "whatsmeow_device")) != 1; time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the device whose pairing was refused stays linked, and in the store")
+		}
 	}
 
 	again, dials := startedBridge(t, path, sealer, time.Hour)
@@ -168,6 +176,8 @@ func TestAPairingUnderTheJIDItReplacesIsKept(t *testing.T) {
 				path := newStore()
 				before := pairedSealed(t, path, tc.paired, "org") // device 1, with Signal rows
 				m, _ := startedBridge(t, path, tc.starts, time.Hour)
+				log := saidLog{Logger: waLog.Noop, mu: &sync.Mutex{}, said: &strings.Builder{}}
+				m.log = log
 				key := sessionKey{owner: "org", address: sealedNumber}
 				old := m.Get(key)
 
@@ -187,13 +197,21 @@ func TestAPairingUnderTheJIDItReplacesIsKept(t *testing.T) {
 				}
 				state := deviceState(t, m)
 
-				_ = old.Client.Store.Save(ctx) // refused, or it writes nothing
+				old.Client.Store.PushName = "the old one's"
+				if err := old.Client.Store.Save(ctx); err == nil && !old.locked.Load() {
+					t.Error("the device that is gone was saved") // a locked one writes nothing
+				}
 				_ = old.Client.Store.Delete(ctx)
 				m.handleEvent(old, &events.LoggedOut{Reason: events.ConnectFailureLoggedOut})
 				time.Sleep(50 * time.Millisecond) // what the replacement left running
 				if got := deviceState(t, m); !reflect.DeepEqual(got, state) {
 					t.Errorf("the old client changed the new device's rows:\nbefore %v\nafter  %v", state, got)
 				}
+				log.mu.Lock()
+				if said := log.said.String(); strings.Contains(said, "Log out the device") {
+					t.Errorf("the JID was logged out, and it is the new device's by now:\n%s", said)
+				}
+				log.mu.Unlock()
 
 				next, dials := startedBridge(t, path, tc.starts, time.Hour)
 				session := next.Get(key)
@@ -268,6 +286,35 @@ func TestASessionsLastWordComesBeforeThePairingThatFollowsIt(t *testing.T) {
 	want := []string{"logged_out/org/unlinked", "connected/org"}
 	if got := wordsOf(t, m.stream, old.key().String()); !reflect.DeepEqual(got, want) {
 		t.Errorf("the stream says %v, want %v", got, want)
+	}
+	if now := m.Get(old.key()); now == nil || now == old {
+		t.Errorf("the bridge holds %+v, want the new pairing", now)
+	}
+}
+
+// A session WhatsApp ends as its owner's new pairing takes its place was replaced: its
+// end is not said, before or after the pairing's connected. Catches a logout that
+// waited for the pairing and was said once it was through, of the session it had just
+// connected.
+func TestASessionReplacedAsItEndsSaysNothing(t *testing.T) {
+	m, held := pullHarness(t)
+	m.ackedRetry = []time.Duration{200 * time.Millisecond, 200 * time.Millisecond, 200 * time.Millisecond}
+	old := heldSession(t, m, "org", held.Address, 1)
+	if _, err := m.store.DB.Exec(`create trigger refuse before insert on bridge_sessions
+		begin select raise(abort, 'refused'); end`); err != nil {
+		t.Fatal(err)
+	}
+	var both sync.WaitGroup
+	both.Go(func() { pairs(t, m, "org", held.Address, 2, deliveryPull, m.stream) }) // being saved
+	time.Sleep(50 * time.Millisecond)
+	both.Go(func() { m.handleEvent(old, &events.LoggedOut{Reason: events.ConnectFailureLoggedOut}) })
+	time.Sleep(50 * time.Millisecond)
+	if _, err := m.store.DB.Exec(`drop trigger refuse`); err != nil {
+		t.Fatal(err)
+	}
+	both.Wait()
+	if got := wordsOf(t, m.stream, old.key().String()); !reflect.DeepEqual(got, []string{"connected/org"}) {
+		t.Errorf("the stream says %v, want the pairing's connected alone", got)
 	}
 	if now := m.Get(old.key()); now == nil || now == old {
 		t.Errorf("the bridge holds %+v, want the new pairing", now)
