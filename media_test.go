@@ -153,6 +153,12 @@ func TestAFileIsReadToItsLimitWhateverItDeclares(t *testing.T) {
 			}
 		})
 	}
+
+	// the client reads a little more than it is to, a seal's length, which a file without one fills
+	_, err := download{read: func(context.Context) ([]byte, error) { return make([]byte, 11), nil }}.within(context.Background(), 10)
+	if !errors.Is(err, errOverLimit) {
+		t.Errorf("a file one byte past its limit: %v", err)
+	}
 }
 
 // A session's own client reads no more of a file than it is to, whatever the
@@ -211,6 +217,9 @@ func TestASessionsClientStopsReadingAtTheLimit(t *testing.T) {
 			}
 			if !errors.Is(err, errOverLimit) {
 				t.Errorf("a file past the limit: %d bytes, %v", len(data), err)
+			}
+			if test.says && len(data) != 0 {
+				t.Errorf("%d bytes were read of a file whose server said it is too long", len(data))
 			}
 			if asked.Load() != 1 {
 				t.Errorf("asked for %d times, want once", asked.Load())
@@ -335,18 +344,19 @@ func TestAFileThatStallsKeepsItsTries(t *testing.T) {
 	if _, err := m.countTry(key, mediaTry("D1")); err != nil { // the process stopped over it once
 		t.Fatal(err)
 	}
-	var held, between []string
-	kept := func() string { return fmt.Sprint(rows(t, m, "bridge_intake_tries")) }
-	tries := 0
-	_, _, _ = download{
-		most:  10,
-		hold:  func(context.Context, int64) (*room, error) { between = append(between, kept()); return nil, nil },
-		read:  func(context.Context) ([]byte, error) { held = append(held, kept()); return nil, errStalled },
-		touch: func() (err error) { tries, err = m.countTry(key, mediaTry("D1")); return err },
-		let:   func() { m.uncountTry(key, mediaTry("D1")) },
-	}.run(context.Background())
-	if tries != 2 || len(held) != 3 || held[0] != held[2] || between[0] != between[2] || held[0] == between[0] {
-		t.Errorf("tries %d: %v as it was read, %v as it waited", tries, held, between)
+	var held []string // the tries counted, each time it is read
+	m.wire = func(*Session) waWire {
+		return &fakeWire{download: func(whatsmeow.DownloadableMessage) ([]byte, error) {
+			held = append(held, fmt.Sprint(rows(t, m, "bridge_intake_tries")))
+			return nil, errStalled
+		}}
+	}
+	handled(t, m, session, documentFrom("D1", 4))
+	if len(held) != 3 || held[0] != held[1] || held[1] != held[2] || !strings.Contains(held[0], "media D1 2 ") {
+		t.Errorf("read with %v counted, want the second try each time", held)
+	}
+	if left := rows(t, m, "bridge_intake_tries"); len(left) != 0 {
+		t.Errorf("%v is left of a message that arrived", left)
 	}
 }
 
@@ -483,6 +493,44 @@ func TestAHistorySyncThatFailsBeforeItsRoomIsLetGo(t *testing.T) {
 	awaitImport(t, m.store)
 	if words := wordsOf(t, next.stream, again.key().String()); fmt.Sprint(words) != "[gap/org/intake]" {
 		t.Errorf("the stream says %v, want the gap", words)
+	}
+}
+
+// A history sync whose try the store will not count is left as it was, for the next
+// connection. Catches one tried uncounted, which could stop the process without end,
+// or the try it never had taken back from it.
+func TestAHistorySyncWhoseTryIsNotCountedIsLeft(t *testing.T) {
+	m, session, _ := intakeHarness(t)
+	m.mu.Lock()
+	delete(m.sessions, session.key()) // kept, and not imported yet
+	m.mu.Unlock()
+	m.handleEvent(session, historySyncEvent(t, "HS1", roomAt))
+	m.mu.Lock()
+	m.sessions[session.key()] = session
+	m.mu.Unlock()
+	for _, statement := range []struct {
+		sql  string
+		left string
+	}{
+		{`create trigger refuse before update on bridge_history_pending when new.tries > 0
+			begin select raise(abort, 'refused'); end`, "[0]"},
+		{`drop trigger refuse`, "[]"},
+	} {
+		if _, err := m.store.DB.Exec(statement.sql); err != nil {
+			t.Fatal(err)
+		}
+		m.importPending(session)
+		var left []int
+		for _, row := range rows(t, m, "bridge_history_pending") {
+			var tries int
+			if err := m.store.DB.QueryRow(`select tries from bridge_history_pending where id = $1`, row[0]).Scan(&tries); err != nil {
+				t.Fatal(err)
+			}
+			left = append(left, tries)
+		}
+		if posted := len(streamMessages(t, m.stream, session.key().String())); fmt.Sprint(left) != statement.left || (posted > 0) != (len(left) == 0) {
+			t.Errorf("%.20s: left with the tries %v, and %d messages posted", statement.sql, left, posted)
+		}
 	}
 }
 

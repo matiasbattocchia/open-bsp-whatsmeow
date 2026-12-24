@@ -406,7 +406,6 @@ func TestASlowDownloadIsCarried(t *testing.T) {
 // held through them all.
 func TestAStalledServerIsAskedOnce(t *testing.T) {
 	setFor(t, &DOWNLOAD_STALL, 50*time.Millisecond)
-	setFor(t, &DOWNLOAD_PATIENCE, 300*time.Millisecond)
 	var asked atomic.Int32
 	over := make(chan struct{})
 	cdn := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -428,7 +427,11 @@ func TestAStalledServerIsAskedOnce(t *testing.T) {
 	defer cdn.Close()
 	defer close(over)
 	client := newClient(openStore(t, t.TempDir()+"/bridge.db").NewDevice("org"), waLog.Noop)
-	for _, path := range []string{"/silent", "/halfway", "/later"} {
+	for path, patience := range map[string]time.Duration{
+		"/silent": 5 * time.Second, "/halfway": 5 * time.Second, // the client's own next try comes after one
+		"/later": 300 * time.Millisecond,
+	} {
+		setFor(t, &DOWNLOAD_PATIENCE, patience)
 		asked.Store(0)
 		start := time.Now()
 		_, err := download{read: func(ctx context.Context) ([]byte, error) {
@@ -438,7 +441,7 @@ func TestAStalledServerIsAskedOnce(t *testing.T) {
 		if !errors.Is(err, errStalled) || asked.Load() != 1 {
 			t.Errorf("%s: asked %d times, %v", path, asked.Load(), err)
 		}
-		if took := time.Since(start); took > 5*time.Second {
+		if took := time.Since(start); took > 3*time.Second {
 			t.Errorf("%s took %s", path, took)
 		}
 	}
@@ -480,6 +483,53 @@ func TestAPictureTakesItsRoomOnceItIsAnswered(t *testing.T) {
 	}
 }
 
+// A picture's server has its time to answer and to send, and the wait for room between
+// the two is not its. Catches a server that says nothing asked for ever, and a picture
+// given up on because other files had the room.
+func TestAPictureIsGivenUpOnWhenItsServerIsLate(t *testing.T) {
+	setFor(t, &PICTURE_TIMEOUT, 50*time.Millisecond)
+	files := &budget{small: newLane(CARRY_SMALL), large: newLane(CARRY_LARGE)}
+	over := make(chan struct{})
+	cdn := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", "4")
+		switch r.URL.Path {
+		case "/halfway":
+			_, _ = w.Write([]byte("jp"))
+			w.(http.Flusher).Flush()
+		case "/sent":
+			_, _ = w.Write([]byte("jpeg"))
+			return
+		}
+		<-over
+	}))
+	defer cdn.Close()
+	defer close(over)
+	for _, path := range []string{"/silent", "/halfway"} {
+		var err error
+		select {
+		case <-doing(func() { _, _, _, err = downloadPicture(context.Background(), cdn.URL+path, files) }):
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%s: still waited for", path)
+		}
+		if err == nil || !strings.Contains(err.Error(), "a picture took over") {
+			t.Errorf("%s: %v", path, err)
+		}
+	}
+
+	empty := filled(t, files.small)
+	var data []byte
+	var held *room
+	var err error
+	waits(t, "a picture", doing(func() { data, _, held, err = downloadPicture(context.Background(), cdn.URL+"/sent", files) }), empty)
+	if err != nil || string(data) != "jpeg" {
+		t.Errorf("a picture that waited for its room: %q %v", data, err)
+	}
+	held.leave()
+	if used(files.small) != 0 {
+		t.Errorf("%d bytes are held by nobody", used(files.small))
+	}
+}
+
 // One receiver's files take half of a lane at most, whatever it does with them, and
 // half of their room while it is handed them. Catches a receiver that takes minutes
 // over each file holding all the room there is, for every other session's.
@@ -513,6 +563,18 @@ func TestAReceiverHoldsHalfOfALane(t *testing.T) {
 	slow[1].leave()
 	if used(files.large) != 0 {
 		t.Errorf("%d bytes are held by nobody", used(files.large))
+	}
+
+	// a wait given up on keeps nothing of the receiver's half
+	empty := filled(t, files.large)
+	gone, cancel := context.WithTimeout(ctx, 10*time.Millisecond)
+	defer cancel()
+	if _, err := files.hold(gone, 50<<20, "https://slow.example"); err == nil {
+		t.Error("a file has room in a lane that is full")
+	}
+	empty()
+	if !files.large.shares["https://slow.example"].TryAcquire(files.large.size / 2) {
+		t.Error("a file that waits no more holds its receiver's share")
 	}
 }
 
@@ -606,8 +668,9 @@ func TestAnUploadNobodyTakesEnds(t *testing.T) {
 }
 
 // A reader that stops reading its file, or takes too long over the whole of it, is let
-// go, and the room with it; one that reads slowly has the file. Catches a reader's
-// connection holding the room of its file for as long as it stays open.
+// go, and the room with it; one that reads slowly has the file, there once while it
+// does. Catches a reader's connection holding the room of its file for as long as it
+// stays open.
 func TestAReaderThatStopsIsLetGo(t *testing.T) {
 	m, session, server, _ := readServer(t, &fakeWire{})
 	uri, err := m.stream.UploadMedia(session, "a.pdf", "application/pdf", make([]byte, 16<<20))
@@ -644,6 +707,9 @@ func TestAReaderThatStopsIsLetGo(t *testing.T) {
 	t.Run("one that stops", func(t *testing.T) {
 		setFor(t, &READ_STALL, 200*time.Millisecond)
 		ask(t)
+		if held := used(readBudget.large); held > 16<<20 {
+			t.Errorf("%d bytes are held for a file of %d that is being read", held, 16<<20)
+		}
 		let(t)
 	})
 	t.Run("one that is slow", func(t *testing.T) {

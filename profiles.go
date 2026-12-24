@@ -391,8 +391,9 @@ func (m *Manager) readOwnProfile(session *Session, changed bool) {
 	own.readAt = now
 }
 
-// PICTURE_TIMEOUT bounds the download of one profile picture.
-const PICTURE_TIMEOUT = 30 * time.Second
+// PICTURE_TIMEOUT bounds the download of one profile picture, before its server
+// answers and after.
+var PICTURE_TIMEOUT = 30 * time.Second
 
 // pictureOf is a person's profile picture as the receiver keeps it: the one kept
 // already while WhatsApp names the same picture, else its thumbnail fetched and

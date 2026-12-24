@@ -44,7 +44,8 @@ const (
 
 // HISTORY_MAX is the largest history sync the bridge imports, inflated
 // (HISTORY_MAX_MB); one is downloaded up to half of it. Read into its messages a sync
-// takes several times its size, twenty when they are short.
+// takes many times its size, some 45 when they are a few words long (README, History
+// and memory).
 var HISTORY_MAX int64 = DEFAULT_HISTORY_MAX_MB << 20
 
 // importUpTo sets the largest history sync imported, which what the ones imported at
