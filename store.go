@@ -570,6 +570,26 @@ func (s *Store) GetMapping(ctx context.Context, deviceJID string) (*SessionMappi
 	return &m, nil
 }
 
+// DevicesGone is every device a mapping names and the session store no longer has.
+func (s *Store) DevicesGone(ctx context.Context) (jids []string, err error) {
+	rows, err := s.DB.QueryContext(ctx, `
+		select device_jid from bridge_sessions
+		where not exists (select 1 from whatsmeow_device where whatsmeow_device.jid = bridge_sessions.device_jid)
+		order by device_jid`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var jid string
+		if err := rows.Scan(&jid); err != nil {
+			return nil, err
+		}
+		jids = append(jids, jid)
+	}
+	return jids, rows.Err()
+}
+
 // SaveWindow keeps the window a session asked for since its pairing.
 func (s *Store) SaveWindow(ctx context.Context, deviceJID string, hours int) error {
 	_, err := s.DB.ExecContext(ctx, `

@@ -2,10 +2,13 @@ package main
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -319,6 +322,89 @@ func TestASessionReplacedAsItEndsSaysNothing(t *testing.T) {
 	if now := m.Get(old.key()); now == nil || now == old {
 		t.Errorf("the bridge holds %+v, want the new pairing", now)
 	}
+}
+
+// A process that stops as a pairing's device takes the place of the one that had its
+// JID, before it is written, leaves the session with neither: the next start says it is
+// logged out, once, and forgets it. A session whose owner has another device goes on,
+// and a word its receiver did not take is said by the start after. Catches a session
+// nothing connects, its consumer told nothing and waiting for it for good.
+func TestASessionWhoseDeviceIsGoneIsEndedAtTheNextStart(t *testing.T) {
+	eachEngine(t, func(t *testing.T, newStore func() string) {
+		ctx := context.Background()
+		sealer := &fileSealer{path: writeKey(t, t.TempDir(), "a")}
+		key := sessionKey{owner: "org", address: sealedNumber}
+		stopped := func(t *testing.T, delivery, webhook string) string {
+			path := newStore()
+			pairedSealed(t, path, sealer, "org")
+			st := openStore(t, path)
+			defer st.DB.Close()
+			st.UseSealer(sealer)
+			device := st.NewDevice("org")
+			pairedAs(device, 1)
+			if err := st.keys.claim(ctx, device, []byte("sealed")); err != nil { // and the process stops
+				t.Fatal(err)
+			}
+			if _, err := st.DB.Exec(`update bridge_sessions set delivery = $1, webhook_url = $2`, delivery, webhook); err != nil {
+				t.Fatal(err)
+			}
+			return path
+		}
+		over := func(t *testing.T, m *Manager) {
+			t.Helper()
+			if m.Get(key) != nil || len(rows(t, m, "bridge_sessions")) != 0 || len(rows(t, m, "bridge_sealed_keys")) != 0 {
+				t.Errorf("the session is still there: %v", deviceState(t, m))
+			}
+		}
+
+		t.Run("pulled", func(t *testing.T) {
+			path := stopped(t, deliveryPull, "")
+			for range 2 {
+				m, dials := startedBridge(t, path, sealer, time.Hour)
+				if got := wordsOf(t, m.stream, key.String()); !reflect.DeepEqual(got, []string{"logged_out/org/unlinked"}) || dials.Load() != 0 {
+					t.Errorf("the stream says %v, %d dialled", got, dials.Load())
+				}
+				over(t, m)
+			}
+		})
+		t.Run("its receiver down", func(t *testing.T) {
+			var up atomic.Bool
+			var heard atomic.Int32
+			receiver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if !up.Load() {
+					w.WriteHeader(http.StatusBadGateway)
+					return
+				}
+				heard.Add(1)
+			}))
+			defer receiver.Close()
+			path := stopped(t, deliveryPush, receiver.URL)
+			m, _ := startedBridge(t, path, sealer, time.Hour)
+			if m.Get(key) != nil || len(rows(t, m, "bridge_sessions")) != 1 {
+				t.Errorf("a session whose word was not taken: %v", deviceState(t, m))
+			}
+			up.Store(true)
+			m, _ = startedBridge(t, path, sealer, time.Hour)
+			if heard.Load() != 1 {
+				t.Errorf("its end was said %d times", heard.Load())
+			}
+			over(t, m)
+		})
+		t.Run("another device of its", func(t *testing.T) {
+			path := newStore()
+			pairedSealed(t, path, sealer, "org")
+			st := openStore(t, path)
+			if err := st.SaveMapping(ctx, SessionMapping{DeviceJID: sealedNumber + ":7@s.whatsapp.net", OrganizationID: "org",
+				Address: sealedNumber, Delivery: deliveryPull}); err != nil {
+				t.Fatal(err)
+			}
+			st.DB.Close()
+			m, dials := startedBridge(t, path, sealer, time.Hour)
+			if m.Get(key) == nil || dials.Load() != 1 || len(wordsOf(t, m.stream, key.String())) != 0 {
+				t.Errorf("the session its owner has: %+v, %d dialled, %v", m.Get(key), dials.Load(), wordsOf(t, m.stream, key.String()))
+			}
+		})
+	})
 }
 
 // A pairing that follows its owner's session as it ends stands with all of what is its

@@ -526,6 +526,10 @@ func (m *Manager) Start(ctx context.Context) error {
 		m.dialResumed(session)
 	}
 
+	if err := m.endDeviceless(ctx); err != nil {
+		m.log.Errorf("End the sessions whose device is gone failed: %v", err)
+	}
+
 	if err := m.endRequestsLeft(ctx); err != nil {
 		m.log.Errorf("End the history requests the last process left: %v", err)
 	}
@@ -533,6 +537,49 @@ func (m *Manager) Start(ctx context.Context) error {
 	go m.watchForResume()
 	go m.writeChatsBehind()
 	go m.sweepRequestsBehind()
+	return nil
+}
+
+// endDeviceless ends each session whose device the store no longer has, as its logout
+// would have: WhatsApp unlinked the device and the process stopped before that was said,
+// or stopped over a pairing that was given its JID, whose device takes its place in the
+// store before it is written. Nothing would connect it, and its consumer would hear
+// nothing at all. One whose word does not go out is kept, for the next start to say.
+func (m *Manager) endDeviceless(ctx context.Context) error {
+	gone, err := m.store.DevicesGone(ctx)
+	if err != nil {
+		return err
+	}
+	for _, name := range gone {
+		mapping, err := m.store.GetMapping(ctx, name)
+		if err != nil {
+			return err
+		}
+		jid, err := types.ParseJID(name)
+		if err != nil || mapping == nil {
+			continue
+		}
+		if m.Get(sessionKey{owner: mapping.OrganizationID, address: mapping.Address}) != nil {
+			continue // its owner's other device goes on
+		}
+		device := m.store.NewDevice(mapping.OrganizationID)
+		device.ID = &jid
+		session := m.register(device, mapping)
+		m.log.Warnf("Session %s has no device in the store any more: ending it", session.key())
+		if err := m.flushOffline(session); err != nil {
+			m.log.Errorf("Release the queue held for %s failed: %v", session.key(), err)
+		}
+		if err := session.receiver.PostSessionEvent(session.word("logged_out", map[string]any{"cause": "unlinked"})); err != nil {
+			m.log.Errorf("Notify logged_out for %s failed, again on the next start: %v", session.key(), err)
+			m.mu.Lock()
+			delete(m.sessions, session.key())
+			m.mu.Unlock()
+			continue
+		}
+		if err := errors.Join(m.store.keys.forget(ctx, device), m.forget(ctx, session)); err != nil {
+			m.log.Errorf("Forget %s failed: %v", session.key(), err)
+		}
+	}
 	return nil
 }
 
