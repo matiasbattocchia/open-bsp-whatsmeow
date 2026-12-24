@@ -534,15 +534,25 @@ func (s *Store) SaveFilter(ctx context.Context, key string, rule *filterRule, if
 		} else if n == 0 {
 			return errRevisionConflict
 		}
-	} else if _, err := s.DB.ExecContext(ctx, `
-		insert into bridge_filters (session, revision, rule, updated_at) values ($1, $2, $3, $4)
-		on conflict (session) do update
-		set revision = excluded.revision, rule = excluded.rule, updated_at = excluded.updated_at`,
-		key, rule.Revision, string(raw), now); err != nil {
+	} else if err := saveRuleOn(ctx, s.DB, key, rule); err != nil {
 		return err
 	}
 	s.filters.set(key, rule)
 	return nil
+}
+
+// saveRuleOn writes rule as the session's, whatever rule it had.
+func saveRuleOn(ctx context.Context, db execer, key string, rule *filterRule) error {
+	raw, err := json.Marshal(rule)
+	if err != nil {
+		return err
+	}
+	_, err = db.ExecContext(ctx, `
+		insert into bridge_filters (session, revision, rule, updated_at) values ($1, $2, $3, $4)
+		on conflict (session) do update
+		set revision = excluded.revision, rule = excluded.rule, updated_at = excluded.updated_at`,
+		key, rule.Revision, string(raw), time.Now().UnixMilli())
+	return err
 }
 
 // ForgetFilter drops the session's rule: after it, everything passes.
@@ -554,38 +564,6 @@ func (s *Store) ForgetFilter(ctx context.Context, key string) error {
 	}
 	s.filters.set(key, nil)
 	return nil
-}
-
-// holdFilter makes rule the session's for this process alone, when the store would
-// not keep it: a pairing still judges by the rule it named. A restart forgets it,
-// and its consumer, hearing connected, writes it again.
-func (s *Store) holdFilter(key string, rule *filterRule) {
-	s.filters.write.Lock()
-	defer s.filters.write.Unlock()
-	s.filters.set(key, rule)
-}
-
-// pairedRule settles the rule of a session its pairing completed (API.md, Pairing a
-// number again): the one the pairing named, when it named one; else the one kept,
-// when the pairing took the place of a session its owner held; else none, so a rule
-// left under the key does not judge a pairing that named none.
-func (m *Manager) pairedRule(ctx context.Context, session *Session, replaced bool) {
-	key := session.key().String()
-	switch {
-	case session.firstRule != nil:
-		if err := m.store.SaveFilter(ctx, key, session.firstRule, nil); err != nil {
-			m.log.Errorf("Keep %s's rule %q failed, holding it in memory: %v", key, session.firstRule.Revision, err)
-			m.store.holdFilter(key, session.firstRule)
-		}
-		if err := m.forgetIgnored(ctx, session, session.firstRule); err != nil {
-			m.log.Errorf("Clear the activity of the chats %s's rule ignores failed: %v", key, err)
-		}
-	case !replaced:
-		if err := m.store.ForgetFilter(ctx, key); err != nil {
-			m.log.Errorf("Drop the rule left under %s failed, judging without it: %v", key, err)
-			m.store.holdFilter(key, nil)
-		}
-	}
 }
 
 // statusOf is a session's status with the revision of its rule.

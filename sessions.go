@@ -53,6 +53,10 @@ type Session struct {
 	// Set while the session is pairing; used to surface QR rotation and
 	// completion to the polling endpoint.
 	Pending *PendingSession
+	// Held while its pairing completes, which PairSuccess and the connection
+	// after it both ask for, and what the device hears by then waits for
+	// (handleEvent).
+	pairing sync.Mutex
 
 	// Groups whose metadata (subject → conversation name) was already sent
 	// this process lifetime; re-sending after a restart is harmless.
@@ -881,7 +885,7 @@ func (p *PendingSession) state() *PairingState {
 // history is what the pairing asks the phone for, which it hears only now.
 // windowHours is the window the session asks, 0 none: the bridge's, or the one
 // of the session the pairing replaces. rule is the filter it names, nil for none
-// (pairedRule).
+// (Store.SavePairing).
 func (m *Manager) CreateSession(
 	ctx context.Context, owner, phoneNumber, agentID, webhookURL, delivery string,
 	history HistoryAsk, windowHours int, rule *filterRule,
@@ -1048,16 +1052,55 @@ func (m *Manager) failPending(session *Session, reason, message string) {
 // paired again: the new session takes the old one's place (replace). Another
 // owner's session of the number is another session, and the pairing touches
 // nothing of it.
+//
+// The pairing is the owner's session once the store says so, and only then does
+// anything say it paired: a session held in memory alone is gone at the next start,
+// with the one it replaced. One the store will not take fails, and leaves the
+// session its owner had as it was.
 func (m *Manager) completePairing(session *Session, ownJID types.JID) {
-	session.Address = ownJID.User
-	session.DeviceJID = ownJID.String()
+	session.pairing.Lock()
+	defer session.pairing.Unlock()
+	if session.Address != "" || session.retired.Load() {
+		return // the other of the two events completed it, or failed it
+	}
+	ctx := context.Background()
+	key := sessionKey{owner: session.OrganizationID, address: ownJID.User}
+	old := m.Get(key)
+	replaced := ""
+	if old != nil {
+		replaced = old.DeviceJID
+		// the session keeps its window unless the pairing asked another
+		session.windowHours.CompareAndSwap(0, old.windowHours.Load())
+	}
+	if err := m.savePairing(ctx, SessionMapping{
+		DeviceJID:      ownJID.String(),
+		OrganizationID: session.OrganizationID,
+		Address:        ownJID.User,
+		AgentID:        session.AgentID,
+		WebhookURL:     session.WebhookURL,
+		Delivery:       session.Delivery,
+		WindowHours:    int(session.windowHours.Load()),
+	}, replaced, session.firstRule); err != nil {
+		m.log.Errorf("Save the pairing of %s for %s failed, unlinking it: %v", ownJID, key, err)
+		session.retired.Store(true) // nothing it hears from here on is a session's
+		if session.Pending != nil {
+			session.Pending.fail(pairRejected, "the bridge could not save the session: pair again")
+		}
+		go func() {
+			// WhatsApp ends the pairing's connection for the device's own, the one
+			// that can log it out
+			session.Client.WaitForConnection(UNLINK_WAIT)
+			m.unlink(session)
+		}()
+		return
+	}
 
+	session.Address, session.DeviceJID = ownJID.User, ownJID.String()
 	m.mu.Lock()
-	old := m.sessions[session.key()]
 	if old != nil {
 		old.retired.Store(true) // first, so nothing the old client hears lands on the new one
 	}
-	m.sessions[session.key()] = session
+	m.sessions[key] = session
 	m.mu.Unlock()
 
 	if session.Pending != nil {
@@ -1067,8 +1110,6 @@ func (m *Manager) completePairing(session *Session, ownJID types.JID) {
 		session.Pending.mu.Unlock()
 	}
 
-	ctx := context.Background()
-
 	if old != nil {
 		// the session keeps the chats it has seen: what the old pairing saw of them is
 		// written first, so that the new rule clears what it ignores of them, and
@@ -1077,23 +1118,11 @@ func (m *Manager) completePairing(session *Session, ownJID types.JID) {
 			m.log.Errorf("Write the chats %s's replaced pairing saw failed: %v", old.key(), err)
 		}
 	}
-	m.pairedRule(ctx, session, old != nil)
-	if old != nil {
-		// the session keeps its window unless the pairing asked another
-		session.windowHours.CompareAndSwap(0, old.windowHours.Load())
-		m.replace(ctx, old, session)
+	if err := m.forgetIgnored(ctx, session, session.firstRule); err != nil {
+		m.log.Errorf("Clear the activity of the chats %s's rule ignores failed: %v", key, err)
 	}
-
-	if err := m.store.SaveMapping(ctx, SessionMapping{
-		DeviceJID:      session.DeviceJID,
-		OrganizationID: session.OrganizationID,
-		Address:        session.Address,
-		AgentID:        session.AgentID,
-		WebhookURL:     session.WebhookURL,
-		Delivery:       session.Delivery,
-		WindowHours:    int(session.windowHours.Load()),
-	}); err != nil {
-		m.log.Errorf("Save mapping for %s failed: %v", ownJID, err)
+	if old != nil {
+		m.replace(ctx, old, session)
 	}
 
 	// the device the pairing linked; device_jid is contract 1's name for it
@@ -1102,6 +1131,31 @@ func (m *Manager) completePairing(session *Session, ownJID types.JID) {
 	); err != nil {
 		m.log.Errorf("Notify connected for %s failed: %v", ownJID, err)
 	}
+}
+
+// settled waits for the session's pairing, when one is completing.
+func (s *Session) settled() {
+	s.pairing.Lock()
+	defer s.pairing.Unlock()
+}
+
+// savePairing is Store.SavePairing, tried again briefly (ACKED_RETRY) when the
+// store refuses it: WhatsApp has linked the device and says so once.
+func (m *Manager) savePairing(ctx context.Context, mapping SessionMapping, replaced string, rule *filterRule) error {
+	waits := ACKED_RETRY
+	if m.ackedRetry != nil {
+		waits = m.ackedRetry
+	}
+	err := m.store.SavePairing(ctx, mapping, replaced, rule)
+	for _, wait := range waits {
+		if err == nil {
+			break
+		}
+		m.log.Warnf("Save the pairing of %s failed, again in %s: %v", mapping.DeviceJID, wait, err)
+		time.Sleep(wait)
+		err = m.store.SavePairing(ctx, mapping, replaced, rule)
+	}
+	return err
 }
 
 // UNLINK_WAIT is how long a replaced session's device is given to log out.
@@ -1142,7 +1196,7 @@ func (m *Manager) replace(ctx context.Context, old, session *Session) {
 		m.postSessionEvent(old, "logged_out", map[string]any{"cause": "replaced"})
 	}
 	sayUnwritten(session)
-	if err := m.store.ForgetReplaced(ctx, old.DeviceJID, old.key()); err != nil {
+	if err := m.store.ForgetReplaced(ctx, old.key()); err != nil {
 		m.log.Errorf("Forget %s's replaced device %s failed: %v", old.key(), old.DeviceJID, err)
 	}
 	if old.locked.Load() {
@@ -1168,10 +1222,11 @@ func (m *Manager) forgetLocked(ctx context.Context, old, session *Session) {
 	}
 }
 
-// unlink logs a replaced session's device out of WhatsApp, which drops it from the
-// session store. One that cannot reach WhatsApp is dropped from the store all the
-// same: nothing runs it, a restart does not bring it back, and the phone lists it
-// until WhatsApp retires it or the person removes it.
+// unlink logs a device out of WhatsApp, a replaced session's or one whose pairing
+// could not be saved, which drops it from the session store. One that cannot reach
+// WhatsApp is dropped from the store all the same: nothing runs it, a restart does
+// not bring it back, and the phone lists it until WhatsApp retires it or the person
+// removes it.
 func (m *Manager) unlink(session *Session) {
 	ctx, cancel := context.WithTimeout(context.Background(), UNLINK_WAIT)
 	defer cancel()
@@ -1179,11 +1234,11 @@ func (m *Manager) unlink(session *Session) {
 	if err == nil {
 		return
 	}
-	m.log.Warnf("Log out %s's replaced device %s failed, dropping it here only: %v",
-		session.Address, session.DeviceJID, err)
+	device := session.Client.Store
+	m.log.Warnf("Log out the device %s, which no session of ours holds, failed, dropping it here only: %v", device.ID, err)
 	session.Client.Disconnect()
-	if err := session.Client.Store.Delete(ctx); err != nil {
-		m.log.Errorf("Drop %s's replaced device %s failed: %v", session.Address, session.DeviceJID, err)
+	if err := device.Delete(ctx); err != nil {
+		m.log.Errorf("Drop the device %s failed: %v", device.ID, err)
 	}
 }
 
@@ -1283,27 +1338,27 @@ func (m *Manager) Logout(ctx context.Context, session *Session) error {
 // which it now is — rather than "not connected"; the mapping row, so boot stops
 // looking for a device that no longer exists; and the session's rows in the
 // bridge's tables (Store.ForgetAccount), its rule among them. Its outbox rows are
-// still delivered, and its stream is still read.
+// still delivered, and its stream is still read. Of a session a pairing replaced
+// there is nothing left to forget: replace did, and what is kept under the key is
+// the new one's.
 func (m *Manager) forget(ctx context.Context, session *Session) error {
 	m.mu.Lock()
-	held := m.sessions[session.key()] == session // not a pairing that replaced it
+	held := m.sessions[session.key()] == session
 	if held {
 		delete(m.sessions, session.key())
 	}
 	m.mu.Unlock()
 
-	forgetAccount := m.store.ForgetAccount
-	if !held { // a pairing that replaced it imports the history the session kept
-		forgetAccount = m.store.ForgetReplaced
+	if !held {
+		return nil
 	}
-	err := forgetAccount(ctx, session.DeviceJID, session.key())
-	if held { // a pairing that replaced it keeps the rule and the chats it has seen
-		if ruleErr := m.store.ForgetFilter(ctx, session.key().String()); ruleErr != nil {
-			err = errors.Join(err, fmt.Errorf("forget the rule: %w", ruleErr))
-		}
-		if chatsErr := m.forgetChats(ctx, session); chatsErr != nil {
-			err = errors.Join(err, fmt.Errorf("forget the chats: %w", chatsErr))
-		}
+
+	err := m.store.ForgetAccount(ctx, session.DeviceJID, session.key())
+	if ruleErr := m.store.ForgetFilter(ctx, session.key().String()); ruleErr != nil {
+		err = errors.Join(err, fmt.Errorf("forget the rule: %w", ruleErr))
+	}
+	if chatsErr := m.forgetChats(ctx, session); chatsErr != nil {
+		err = errors.Join(err, fmt.Errorf("forget the chats: %w", chatsErr))
 	}
 	return err
 }

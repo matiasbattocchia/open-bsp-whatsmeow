@@ -116,7 +116,11 @@ func (m *Manager) loadIntakeTries(ctx context.Context) error {
 // what the message says is written, or once it is let go with a gap. An event
 // left unhandled is owed again by WhatsApp on the session's next connection,
 // which comes once the store takes writes again (owesRedelivery).
+//
+// What a device hears while its pairing is being saved waits: until then it is no
+// one's, and it would be dropped as heard by a session still pairing.
 func (m *Manager) handleEvent(session *Session, evt any) bool {
+	session.settled()
 	handled := m.handled(session, evt)
 	if !handled {
 		m.owesRedelivery(session)

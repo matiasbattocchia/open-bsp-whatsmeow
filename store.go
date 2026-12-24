@@ -499,7 +499,12 @@ type SessionMapping struct {
 }
 
 func (s *Store) SaveMapping(ctx context.Context, m SessionMapping) error {
-	_, err := s.DB.ExecContext(ctx, `
+	return saveMappingOn(ctx, s.DB, m)
+}
+
+// saveMappingOn is SaveMapping in a transaction, or on the database.
+func saveMappingOn(ctx context.Context, db execer, m SessionMapping) error {
+	_, err := db.ExecContext(ctx, `
 		insert into bridge_sessions (device_jid, organization_id, address, agent_id, webhook_url, delivery, window_hours)
 		values ($1, $2, $3, $4, $5, $6, $7)
 		on conflict (device_jid) do update
@@ -508,6 +513,46 @@ func (s *Store) SaveMapping(ctx context.Context, m SessionMapping) error {
 		    delivery = excluded.delivery, window_hours = excluded.window_hours`,
 		m.DeviceJID, m.OrganizationID, m.Address, m.AgentID, m.WebhookURL, m.Delivery, m.WindowHours)
 	return err
+}
+
+// SavePairing writes what makes a completed pairing its owner's session, all of it
+// or nothing: its mapping, in place of the one of the device it replaces (replaced,
+// "" for none), and its rule (API.md, Pairing a number again): the one the pairing
+// named, when it named one; else the one kept, when it replaces a session; else
+// none, so a rule left under the key does not judge a pairing that named none.
+func (s *Store) SavePairing(ctx context.Context, m SessionMapping, replaced string, rule *filterRule) error {
+	key := sessionKey{owner: m.OrganizationID, address: m.Address}.String()
+	s.filters.write.Lock()
+	defer s.filters.write.Unlock()
+	tx, err := s.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if replaced != "" {
+		if _, err := tx.ExecContext(ctx, `delete from bridge_sessions where device_jid = $1`, replaced); err != nil {
+			return err
+		}
+	}
+	if err := saveMappingOn(ctx, tx, m); err != nil {
+		return err
+	}
+	switch {
+	case rule != nil:
+		err = saveRuleOn(ctx, tx, key, rule)
+	case replaced == "":
+		_, err = tx.ExecContext(ctx, `delete from bridge_filters where session = $1`, key)
+	}
+	if err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	if rule != nil || replaced == "" {
+		s.filters.set(key, rule)
+	}
+	return nil
 }
 
 func (s *Store) GetMapping(ctx context.Context, deviceJID string) (*SessionMapping, error) {
@@ -590,14 +635,15 @@ func (s *Store) ForgetAccount(ctx context.Context, deviceJID string, key session
 	return s.forgetAccount(ctx, deviceJID, key, false)
 }
 
-// ForgetReplaced is ForgetAccount for a device its owner paired again, but for the
-// history syncs it kept and had yet to import: they are under the key the new
-// pairing keeps, which imports them (Manager.replace).
-func (s *Store) ForgetReplaced(ctx context.Context, deviceJID string, key sessionKey) error {
-	return s.forgetAccount(ctx, deviceJID, key, true)
+// ForgetReplaced is ForgetAccount for a device its owner paired again, but for its
+// mapping, which went as the new pairing's was saved (SavePairing), and the history
+// syncs it kept and had yet to import: they are under the key the new pairing
+// keeps, which imports them (Manager.replace).
+func (s *Store) ForgetReplaced(ctx context.Context, key sessionKey) error {
+	return s.forgetAccount(ctx, "", key, true)
 }
 
-func (s *Store) forgetAccount(ctx context.Context, deviceJID string, key sessionKey, keepHistory bool) error {
+func (s *Store) forgetAccount(ctx context.Context, deviceJID string, key sessionKey, replaced bool) error {
 	tx, err := s.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -605,13 +651,13 @@ func (s *Store) forgetAccount(ctx context.Context, deviceJID string, key session
 	defer tx.Rollback()
 
 	statements := []struct{ query, arg string }{
-		{`delete from bridge_sessions where device_jid = $1`, deviceJID},
 		{`delete from bridge_profiles where account = $1`, key.String()},
 		{`delete from bridge_intake_tries where address = $1`, key.String()},
 	}
-	if !keepHistory {
-		statements = append(statements, struct{ query, arg string }{
-			`delete from bridge_history_pending where address = $1`, key.String()})
+	if !replaced {
+		statements = append(statements,
+			struct{ query, arg string }{`delete from bridge_sessions where device_jid = $1`, deviceJID},
+			struct{ query, arg string }{`delete from bridge_history_pending where address = $1`, key.String()})
 	}
 	for _, statement := range statements {
 		if _, err := tx.ExecContext(ctx, statement.query, statement.arg); err != nil {
@@ -621,7 +667,7 @@ func (s *Store) forgetAccount(ctx context.Context, deviceJID string, key session
 
 	var others int
 	if err := tx.QueryRowContext(ctx, `
-		select count(*) from bridge_sessions where address = $1`, key.address,
+		select count(*) from bridge_sessions where address = $1 and organization_id <> $2`, key.address, key.owner,
 	).Scan(&others); err != nil {
 		return err
 	}

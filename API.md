@@ -278,7 +278,7 @@ logged.
 | `code_type_unsupported` | Telegram | A delivery a server cannot receive (Firebase SMS) |
 | `flood` | Telegram | `retry_after` says when a code can be asked again |
 | `banned` | both | |
-| `rejected` | both | Anything else the platform refused, its words in `error` |
+| `rejected` | both | Anything else the platform refused, its words in `error`; also a pairing the bridge could not save, which it unlinks |
 
 ### Pairing a number again
 
