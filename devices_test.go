@@ -638,8 +638,9 @@ func clearStore(t *testing.T, path string) map[string][][]any {
 }
 
 // With no sealer, a v0.3.0 store is what it was: the start writes nothing and
-// dials every session, its device saved and deleted by sqlstore itself, and a
-// pairing's device writes its keys in the clear, as whatsmeow does alone.
+// dials every session, saving its device again changes nothing, and a pairing's
+// device writes its keys in the clear, as whatsmeow does alone, and leaves nothing
+// when it is deleted.
 func TestWithNoSealerAStoreIsV030s(t *testing.T) {
 	eachEngine(t, testNoSealer)
 }
@@ -656,10 +657,28 @@ func testNoSealer(t *testing.T, newStore func() string) {
 	if session == nil || session.locked.Load() || dials.Load() != 1 {
 		t.Fatal("the session was not dialled")
 	}
-	if session.Client.Store.Container != store.DeviceContainer(m.store.Container) {
-		t.Error("the session's device is not sqlstore's own")
+	ctx := context.Background()
+	if err := session.Client.Store.Save(ctx); err != nil {
+		t.Errorf("Save: %v", err)
 	}
-	if device := m.store.NewDevice("org"); device.Container != store.DeviceContainer(m.store.Container) {
-		t.Error("a pairing's device is not sqlstore's own")
+	if got := deviceState(t, m); !reflect.DeepEqual(got, clear) {
+		t.Errorf("saving the device again changed the store:\nbefore %v\nafter  %v", clear, got)
+	}
+
+	device := m.store.NewDevice("org")
+	pairedAs(device, 2)
+	if err := device.Save(ctx); err != nil {
+		t.Fatalf("a pairing's save: %v", err)
+	}
+	withSignalRows(t, device)
+	kept, err := m.store.Container.GetDevice(ctx, *device.ID)
+	if err != nil || kept == nil || !reflect.DeepEqual(keysOf(kept), keysOf(device)) {
+		t.Errorf("a pairing's row does not hold its keys (%v)", err)
+	}
+	if err := device.Delete(ctx); err != nil {
+		t.Errorf("Delete: %v", err)
+	}
+	if got := deviceState(t, m); !reflect.DeepEqual(got, clear) {
+		t.Errorf("a pairing's device deleted left something:\nbefore %v\nafter  %v", clear, got)
 	}
 }

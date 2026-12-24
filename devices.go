@@ -41,7 +41,23 @@ type keyring struct {
 
 	// The devices whose sealed copy is known to hold the keys they carry: saving
 	// one again writes its row and seals nothing.
-	current sync.Map // jid → struct{}
+	current sync.Map // carried → struct{}
+
+	// Held while a device's row and its sealed copy are written or dropped: they
+	// are kept by JID, which two devices of a number can have had in turn.
+	writes sync.Mutex
+}
+
+// carried names a device by the keys it carries: its JID, which WhatsApp may give
+// again once the device that had it is gone, and the signature of its pre-key,
+// which its row keeps in the clear whether its keys are sealed or not.
+type carried struct {
+	jid       string
+	signature [64]byte
+}
+
+func carriedBy(device *store.Device) carried {
+	return carried{jid: device.ID.String(), signature: *device.SignedPreKey.Signature}
 }
 
 // createSealedKeys makes the sealed copies' table. A copy is written before its
@@ -65,14 +81,19 @@ func (st *Store) UseSealer(sealer Sealer) {
 // when whatsmeow first saves it, at pairing, and never reach whatsmeow_device.
 func (st *Store) NewDevice(owner string) *store.Device {
 	device := st.Container.NewDevice()
-	if st.keys.sealer != nil {
-		device.Container = st.keys.container(owner)
+	device.Container = st.keys.container(owner)
+	if st.keys.sealer == nil {
+		device.Container = st.keys.clearContainer()
 	}
 	return device
 }
 
-func (k *keyring) container(owner string) *sealingContainer {
-	return &sealingContainer{keys: k, owner: owner}
+func (k *keyring) container(owner string) *deviceContainer {
+	return &deviceContainer{keys: k, owner: owner}
+}
+
+func (k *keyring) clearContainer() *deviceContainer {
+	return &deviceContainer{keys: k, clear: true}
 }
 
 // sealedKeys is what a sealed copy opens to. JID names the device it belongs
@@ -171,11 +192,12 @@ func (k *keyring) initialize(device *store.Device, container store.DeviceContain
 
 // open readies a device the store holds for its session, owner's: its keys
 // restored from their sealed copy, or, in the clear, sealed now when a sealer is
-// set. With no sealer and keys in the clear it touches nothing, as v0.3.0. An
+// set. With no sealer and keys in the clear it writes nothing, as v0.3.0. An
 // error is a device whose keys do not open: it is locked, and keeps its
 // placeholders, which nothing connects, saves or deletes.
 func (k *keyring) open(ctx context.Context, device *store.Device, owner string) error {
 	if !holdsPlaceholders(device) {
+		device.Container = k.clearContainer()
 		if k.sealer == nil {
 			return nil
 		}
@@ -222,7 +244,7 @@ func (k *keyring) restore(ctx context.Context, device *store.Device, owner strin
 		return err
 	}
 	k.initialize(device, k.container(owner))
-	k.current.Store(jid, struct{}{})
+	k.current.Store(carriedBy(device), struct{}{})
 	return nil
 }
 
@@ -244,14 +266,14 @@ func (k *keyring) sealInPlace(ctx context.Context, device *store.Device, owner s
 	}
 	jid := device.ID.String()
 	zero := make([]byte, 32)
+	k.writes.Lock()
+	defer k.writes.Unlock()
 	tx, err := k.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	if _, err := tx.ExecContext(ctx, `
-		insert into bridge_sealed_keys (jid, sealed) values ($1, $2)
-		on conflict (jid) do update set sealed = excluded.sealed`, jid, sealed); err != nil {
+	if err := keepSealed(ctx, tx, jid, sealed); err != nil {
 		return err
 	}
 	result, err := tx.ExecContext(ctx, `
@@ -268,8 +290,16 @@ func (k *keyring) sealInPlace(ctx context.Context, device *store.Device, owner s
 	if err := tx.Commit(); err != nil {
 		return err
 	}
-	k.current.Store(jid, struct{}{})
+	k.current.Store(carriedBy(device), struct{}{})
 	return nil
+}
+
+// keepSealed writes the sealed copy of the device jid names, over any it had.
+func keepSealed(ctx context.Context, db execer, jid string, sealed []byte) error {
+	_, err := db.ExecContext(ctx, `
+		insert into bridge_sealed_keys (jid, sealed) values ($1, $2)
+		on conflict (jid) do update set sealed = excluded.sealed`, jid, sealed)
+	return err
 }
 
 // writeClear writes a restored device's keys back into its row, and drops the
@@ -300,26 +330,33 @@ func (k *keyring) writeClear(ctx context.Context, device *store.Device) error {
 	if err := tx.Commit(); err != nil {
 		return err
 	}
-	k.current.Delete(jid)
+	k.current.Delete(carriedBy(device))
 	return nil
 }
 
-// sealingContainer is a device's container while a sealer seals its keys, or
-// while they do not open. owner names, with the device's number, the session its
-// keys are bound to.
-type sealingContainer struct {
+// deviceContainer is the container of every device the bridge pairs or holds. It
+// seals a device's keys while a sealer does, keeps one whose keys do not open, and
+// has a device write and drop its own row only: sqlstore's writes and drops by JID,
+// which WhatsApp may have given to the number's next device meanwhile.
+type deviceContainer struct {
 	keys  *keyring
-	owner string
+	owner string // with the device's number, the session its keys are bound to
+	clear bool   // the device's row holds its keys, and saving it seals nothing
 }
 
-var _ store.DeviceContainer = (*sealingContainer)(nil)
+var _ store.DeviceContainer = (*deviceContainer)(nil)
 
 // PutDevice writes the sealed copy first, then the row, from a copy of the
 // device carrying the placeholders. A failure between the two leaves a sealed
 // copy with no row, which the next pairing of the JID writes over, never a row
 // whose keys are gone. The device itself keeps its keys, and gets the stores
 // sqlstore gave only the copy.
-func (c *sealingContainer) PutDevice(ctx context.Context, device *store.Device) error {
+//
+// A pairing's first save under a JID another device had drops what that one left:
+// saved over it, the row would keep the old keys, which sqlstore's upsert does not
+// touch. A device saved before whose JID is another's by now is the old one, and
+// writes nothing.
+func (c *deviceContainer) PutDevice(ctx context.Context, device *store.Device) error {
 	if device.ID == nil {
 		return sqlstore.ErrDeviceIDMustBeSet
 	}
@@ -330,20 +367,32 @@ func (c *sealingContainer) PutDevice(ctx context.Context, device *store.Device) 
 	}
 	k := c.keys
 	jid := device.ID.String()
-	if _, ok := k.current.Load(jid); !ok {
+	var sealed []byte
+	if _, ok := k.current.Load(carriedBy(device)); !c.clear && !ok {
 		if k.sealer == nil {
 			return fmt.Errorf("%w: no sealer to seal the keys of %s", errKeysUnavailable, jid)
 		}
-		sealed, err := k.seal(ctx, device, c.owner)
-		if err != nil {
+		var err error
+		if sealed, err = k.seal(ctx, device, c.owner); err != nil {
 			return fmt.Errorf("seal the keys of %s: %w", jid, err)
 		}
-		if _, err := k.db.ExecContext(ctx, `
-			insert into bridge_sealed_keys (jid, sealed) values ($1, $2)
-			on conflict (jid) do update set sealed = excluded.sealed`, jid, sealed); err != nil {
-			return fmt.Errorf("keep the sealed keys of %s: %w", jid, err)
+	}
+
+	k.writes.Lock()
+	defer k.writes.Unlock()
+	first := !device.Initialized
+	if err := k.claim(ctx, device, sealed); err != nil {
+		return err
+	}
+	if sealed != nil {
+		k.current.Store(carriedBy(device), struct{}{})
+	}
+	if c.clear {
+		err := k.inner.PutDevice(ctx, device)
+		if first {
+			device.Container = c // sqlstore gives a device it saves first its own
 		}
-		k.current.Store(jid, struct{}{})
+		return err
 	}
 
 	row := *device
@@ -357,16 +406,55 @@ func (c *sealingContainer) PutDevice(ctx context.Context, device *store.Device) 
 	if err := k.inner.PutDevice(ctx, &row); err != nil {
 		return err
 	}
-	if !device.Initialized {
+	if first {
 		k.initialize(device, c)
 	}
 	return nil
 }
 
+// claim has the store ready for device's row, in one transaction: another device's
+// under its JID is dropped, with the Signal rows hanging off it, when device is a
+// pairing's (never saved), and refuses the save of any other; and sealed, when
+// there is one, is kept.
+func (k *keyring) claim(ctx context.Context, device *store.Device, sealed []byte) error {
+	jid, signature := device.ID.String(), device.SignedPreKey.Signature[:]
+	tx, err := k.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if device.Initialized {
+		var others int
+		if err := tx.QueryRowContext(ctx, `
+			select count(*) from whatsmeow_device where jid = $1 and signed_pre_key_sig <> $2`,
+			jid, signature).Scan(&others); err != nil {
+			return fmt.Errorf("read the row of %s: %w", jid, err)
+		}
+		if others > 0 {
+			return fmt.Errorf("%s is another pairing's device by now: the one before it is not saved", jid)
+		}
+	} else {
+		dropped, err := tx.ExecContext(ctx, `
+			delete from whatsmeow_device where jid = $1 and signed_pre_key_sig <> $2`, jid, signature)
+		if err != nil {
+			return fmt.Errorf("drop the device that had %s: %w", jid, err)
+		}
+		if n, _ := dropped.RowsAffected(); n > 0 {
+			k.log.Warnf("Dropped the device that had %s before this pairing", jid)
+		}
+	}
+	if sealed != nil {
+		if err := keepSealed(ctx, tx, jid, sealed); err != nil {
+			return fmt.Errorf("keep the sealed keys of %s: %w", jid, err)
+		}
+	}
+	return tx.Commit()
+}
+
 // DeleteDevice drops an opened device's row, whose Signal rows go with it, then
 // its sealed copy. A locked one is kept: nothing the bridge does without its keys
 // may cost the session.
-func (c *sealingContainer) DeleteDevice(ctx context.Context, device *store.Device) error {
+func (c *deviceContainer) DeleteDevice(ctx context.Context, device *store.Device) error {
 	if device.ID == nil {
 		return sqlstore.ErrDeviceIDMustBeSet
 	}
@@ -377,20 +465,37 @@ func (c *sealingContainer) DeleteDevice(ctx context.Context, device *store.Devic
 }
 
 // forget drops a device whatever its keys: its row, whose Signal rows go with it,
-// then its sealed copy. It is the one delete a locked device gets, for a session
-// its owner paired again (Manager.forgetLocked); everything else deletes through
-// the device's container, which keeps a locked one.
+// and its sealed copy; nothing of another device that has its JID by now. It is
+// the one delete a locked device gets, for a session its owner paired again
+// (Manager.forgetLocked); everything else deletes through the device's container,
+// which keeps a locked one.
 func (k *keyring) forget(ctx context.Context, device *store.Device) error {
 	if device == nil || device.ID == nil {
 		return nil
 	}
-	if err := k.inner.DeleteDevice(ctx, device); err != nil {
+	jid := device.ID.String()
+	k.writes.Lock()
+	defer k.writes.Unlock()
+	tx, err := k.db.BeginTx(ctx, nil)
+	if err != nil {
 		return err
 	}
-	jid := device.ID.String()
-	k.current.Delete(jid)
-	_, err := k.db.ExecContext(ctx, `delete from bridge_sealed_keys where jid = $1`, jid)
-	return err
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `
+		delete from whatsmeow_device where jid = $1 and signed_pre_key_sig = $2`,
+		jid, device.SignedPreKey.Signature[:]); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `
+		delete from bridge_sealed_keys where jid = $1
+		and not exists (select 1 from whatsmeow_device where whatsmeow_device.jid = $1)`, jid); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	k.current.Delete(carriedBy(device))
+	return nil
 }
 
 // KEYS_RETRY is how often a locked session's keys are tried again.

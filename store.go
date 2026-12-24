@@ -650,17 +650,20 @@ func (s *Store) forgetAccount(ctx context.Context, deviceJID string, key session
 	}
 	defer tx.Rollback()
 
-	statements := []struct{ query, arg string }{
-		{`delete from bridge_profiles where account = $1`, key.String()},
-		{`delete from bridge_intake_tries where address = $1`, key.String()},
+	queries := []string{
+		`delete from bridge_profiles where account = $1`,
+		`delete from bridge_intake_tries where address = $1`,
 	}
 	if !replaced {
-		statements = append(statements,
-			struct{ query, arg string }{`delete from bridge_sessions where device_jid = $1`, deviceJID},
-			struct{ query, arg string }{`delete from bridge_history_pending where address = $1`, key.String()})
+		queries = append(queries, `delete from bridge_history_pending where address = $1`)
+		// the owner too: the device's JID may be another owner's pairing by now
+		if _, err := tx.ExecContext(ctx, `
+			delete from bridge_sessions where device_jid = $1 and organization_id = $2`, deviceJID, key.owner); err != nil {
+			return err
+		}
 	}
-	for _, statement := range statements {
-		if _, err := tx.ExecContext(ctx, statement.query, statement.arg); err != nil {
+	for _, query := range queries {
+		if _, err := tx.ExecContext(ctx, query, key.String()); err != nil {
 			return err
 		}
 	}

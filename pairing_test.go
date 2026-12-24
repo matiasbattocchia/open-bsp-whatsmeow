@@ -134,3 +134,96 @@ func TestAPairingIsConnectedOnceItIsSaved(t *testing.T) {
 		t.Errorf("connected was said of a session the store does not hold (%v)", err)
 	}
 }
+
+// WhatsApp may give a pairing the JID of the device it replaces, once that one is
+// gone: unlinked on the phone while the bridge was down, say. The store then holds the
+// new device alone, its keys, its registration and none of the old one's Signal rows,
+// and nothing the old client still does takes it: not its logout, nor the save and the
+// delete whatsmeow makes of a device by its JID. A restart opens the new one's keys.
+// Catches the row that kept the old keys (sqlstore's upsert writes over none), the new
+// keys never sealed since the JID was, and the replaced device's logout, which named
+// and deleted the one that replaced it.
+func TestAPairingUnderTheJIDItReplacesIsKept(t *testing.T) {
+	eachEngine(t, func(t *testing.T, newStore func() string) {
+		sealer := &fileSealer{path: writeKey(t, t.TempDir(), "a")}
+		other := &fileSealer{path: writeKey(t, t.TempDir(), "b")}
+		kms := fakeKMSSealer(newFakeKMS())
+		for _, tc := range []struct {
+			name           string
+			paired, starts Sealer
+		}{
+			{"sealed", sealer, sealer},
+			{"sealed by a KMS", kms, kms},
+			{"in the clear", nil, nil},
+			{"the old one locked", other, sealer},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				ctx := context.Background()
+				path := newStore()
+				before := pairedSealed(t, path, tc.paired, "org") // device 1, with Signal rows
+				m, _ := startedBridge(t, path, tc.starts, time.Hour)
+				key := sessionKey{owner: "org", address: sealedNumber}
+				old := m.Get(key)
+
+				paired := sealedPairing(t, m, "org", 1, nil)
+				device := paired.Client.Store
+				keys, registration := keysOf(device), device.RegistrationID
+				if reflect.DeepEqual(keys, before) {
+					t.Fatal("the two pairings share their keys")
+				}
+				if left := rows(t, m, "whatsmeow_identity_keys"); len(left) != 0 {
+					t.Errorf("the new device starts with the old one's Signal rows: %v", left)
+				}
+				withSignalRows(t, device)
+				m.handleEvent(paired, &events.PairSuccess{ID: *device.ID})
+				if m.Get(key) != paired {
+					t.Fatal("the pairing did not take the session's place")
+				}
+				state := deviceState(t, m)
+
+				_ = old.Client.Store.Save(ctx) // refused, or it writes nothing
+				_ = old.Client.Store.Delete(ctx)
+				m.handleEvent(old, &events.LoggedOut{Reason: events.ConnectFailureLoggedOut})
+				time.Sleep(50 * time.Millisecond) // what the replacement left running
+				if got := deviceState(t, m); !reflect.DeepEqual(got, state) {
+					t.Errorf("the old client changed the new device's rows:\nbefore %v\nafter  %v", state, got)
+				}
+
+				next, dials := startedBridge(t, path, tc.starts, time.Hour)
+				session := next.Get(key)
+				if session == nil || session.locked.Load() || dials.Load() != 1 {
+					t.Fatalf("a restart does not dial the new pairing: %+v", session)
+				}
+				if got := session.Client.Store; !reflect.DeepEqual(keysOf(got), keys) || got.RegistrationID != registration {
+					t.Error("a restart opens the keys of the device that is gone")
+				}
+			})
+		}
+	})
+}
+
+// The JID may come back as another owner's pairing of the number: what ends the first
+// owner's session leaves the other's mapping. Catches the mapping dropped by JID alone,
+// and the other owner's session gone at the next start.
+func TestASessionsEndLeavesAnotherOwnersPairingOfItsJID(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "bridge.db")
+	sealer := &fileSealer{path: writeKey(t, dir, "a")}
+	pairedSealed(t, path, sealer, "org")
+	m, _ := startedBridge(t, path, sealer, time.Hour)
+	first := m.Get(sessionKey{owner: "org", address: sealedNumber})
+	second := sealedPairing(t, m, "other", 1, nil)
+	keys := keysOf(second.Client.Store)
+	m.handleEvent(second, &events.PairSuccess{ID: *second.Client.Store.ID})
+
+	_ = first.Client.Store.Delete(context.Background()) // as whatsmeow does before it says so
+	m.handleEvent(first, &events.LoggedOut{Reason: events.ConnectFailureLoggedOut})
+	if m.Get(first.key()) != nil {
+		t.Fatal("the session logged out is still held")
+	}
+	next, _ := startedBridge(t, path, sealer, time.Hour)
+	held := next.Get(second.key())
+	if held == nil || held.locked.Load() || !reflect.DeepEqual(keysOf(held.Client.Store), keys) {
+		t.Errorf("the other owner's session did not outlive the first one's end: %+v", held)
+	}
+}

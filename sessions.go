@@ -1199,11 +1199,16 @@ func (m *Manager) replace(ctx context.Context, old, session *Session) {
 	if err := m.store.ForgetReplaced(ctx, old.key()); err != nil {
 		m.log.Errorf("Forget %s's replaced device %s failed: %v", old.key(), old.DeviceJID, err)
 	}
-	if old.locked.Load() {
-		m.forgetLocked(ctx, old, session)
-		return
+	switch {
+	case old.DeviceJID == session.DeviceJID:
+		// WhatsApp gave the old device's place, which it had freed, to the new one: a
+		// logout would name the new one, and its row went as the new one's was saved
+		go old.Client.Disconnect()
+	case old.locked.Load():
+		m.forgetLocked(ctx, old)
+	default:
+		go m.unlink(old)
 	}
-	go m.unlink(old)
 }
 
 // forgetLocked drops a replaced session's device whose keys never opened: its row,
@@ -1212,10 +1217,7 @@ func (m *Manager) replace(ctx context.Context, old, session *Session) {
 // asks (DeleteDevice); but its owner paired the number again, so nothing will open
 // it any more, and kept it would only sit in the store with no session to name it.
 // The phone lists it until WhatsApp retires it or the person removes it.
-func (m *Manager) forgetLocked(ctx context.Context, old, session *Session) {
-	if old.DeviceJID == session.DeviceJID {
-		return // the new pairing's own row
-	}
+func (m *Manager) forgetLocked(ctx context.Context, old *Session) {
 	m.log.Warnf("Session %s's replaced device %s is locked: dropping it here only", old.key(), old.DeviceJID)
 	if err := m.store.keys.forget(ctx, old.Client.Store); err != nil {
 		m.log.Errorf("Drop %s's replaced device %s failed: %v", old.key(), old.DeviceJID, err)
