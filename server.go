@@ -847,20 +847,22 @@ var kindToMediaType = map[string]whatsmeow.MediaType{
 // against the session's receiver, which is where this bridge already posts its
 // webhooks — so a consumer serving its own media states its address once. A
 // session that pulls has no receiver, and its consumer sends absolute links.
+//
+// An error says what is wrong with the link and never the link (withoutLink).
 func resolveMediaURL(base, media string) (string, error) {
 	ref, err := url.Parse(media)
 	if err != nil {
-		return "", fmt.Errorf("media_url: %w", err)
+		return "", fmt.Errorf("media_url: %w", withoutLink(err))
 	}
 	if ref.IsAbs() {
 		return media, nil
 	}
 	if base == "" {
-		return "", fmt.Errorf("media_url %s is relative, and a session that pulls has no receiver to resolve it against", media)
+		return "", errors.New("media_url is relative, and a session that pulls has no receiver to resolve it against")
 	}
 	b, err := url.Parse(base)
 	if err != nil {
-		return "", fmt.Errorf("receiver base: %w", err)
+		return "", fmt.Errorf("receiver base: %w", withoutLink(err))
 	}
 	return b.ResolveReference(ref).String(), nil
 }
@@ -893,33 +895,11 @@ func buildMediaMessage(r *http.Request, session *Session, chat types.JID, req di
 			fmt.Errorf("file too large for WhatsApp: %d bytes (limit %d for %s)", file.Size, maxSize, kind)
 	}
 
-	resp, err := http.Get(req.MediaURL)
+	data, release, status, err := fetchMedia(r.Context(), req.MediaURL, maxSize, mediaUploadTimeout(int(maxSize)))
 	if err != nil {
-		return nil, http.StatusServiceUnavailable, fmt.Errorf("fetch media: %w", err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode >= 300 {
-		// A file storage no longer has, or never had, stays missing.
-		status := http.StatusUnprocessableEntity
-		if resp.StatusCode >= 500 || resp.StatusCode == http.StatusTooManyRequests {
-			status = http.StatusServiceUnavailable
-		}
-		return nil, status, fmt.Errorf("fetch media: storage responded %d", resp.StatusCode)
-	}
-
-	size := resp.ContentLength
-	if size < 0 || size > maxSize {
-		size = maxSize
-	}
-	release, err := holdMedia(r.Context(), size)
-	if err != nil {
-		return nil, http.StatusServiceUnavailable, fmt.Errorf("read media: %w", err)
+		return nil, status, err
 	}
 	defer release()
-	data, err := io.ReadAll(io.LimitReader(resp.Body, maxSize+1))
-	if err != nil {
-		return nil, http.StatusServiceUnavailable, fmt.Errorf("read media: %w", err)
-	}
 	if int64(len(data)) > maxSize {
 		return nil, http.StatusUnprocessableEntity,
 			fmt.Errorf("file too large for WhatsApp: >%d bytes for %s", maxSize, kind)

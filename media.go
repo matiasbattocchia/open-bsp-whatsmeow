@@ -8,6 +8,9 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
+	"strings"
+	"time"
 
 	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/proto/waHistorySync"
@@ -278,4 +281,75 @@ func inflatedSize(blob []byte) (int64, error) {
 		return 0, fmt.Errorf("a history sync of %d bytes inflates to more than the %d the bridge imports", len(blob), HISTORY_MAX)
 	}
 	return size, nil
+}
+
+// fetchMedia reads the file a dispatch names by link, up to one byte past most, so
+// that a larger one shows, and holds the memory it takes (release). The storage has
+// wait to answer, and as much again to give the file over: one that hangs would hold
+// the dispatch, and its key, for good. It ends with ctx, its caller's. An error comes
+// with the dispatch's status, 422 for a file that stays missing and 503 for the
+// rest, and never says the link, which is signed: whoever reads it could take the
+// file, and the answer is kept, by the bridge and by its caller, and logged.
+func fetchMedia(ctx context.Context, link string, most int64, wait time.Duration) (data []byte, release func(), status int, err error) {
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	late := time.AfterFunc(wait, func() { cancel(fmt.Errorf("storage took over %s", wait)) })
+	defer late.Stop()
+	failed := func(doing string, err error) ([]byte, func(), int, error) {
+		if ctx.Err() != nil {
+			err = context.Cause(ctx)
+		}
+		return nil, nil, http.StatusServiceUnavailable, fmt.Errorf("%s media: %w", doing, withoutLink(err))
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, link, nil)
+	if err != nil {
+		return failed("fetch", err)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return failed("fetch", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 300 {
+		// A file storage no longer has, or never had, stays missing.
+		status := http.StatusUnprocessableEntity
+		if resp.StatusCode >= 500 || resp.StatusCode == http.StatusTooManyRequests {
+			status = http.StatusServiceUnavailable
+		}
+		return nil, nil, status, fmt.Errorf("fetch media: storage responded %d", resp.StatusCode)
+	}
+
+	size := resp.ContentLength
+	if size < 0 || size > most {
+		size = most
+	}
+	late.Stop() // the wait for room is not the storage's
+	release, err = holdMedia(ctx, size)
+	if err != nil {
+		return failed("read", err)
+	}
+	late.Reset(wait)
+	data, err = io.ReadAll(io.LimitReader(resp.Body, most+1))
+	if err != nil {
+		release()
+		return failed("read", err)
+	}
+	return data, release, http.StatusOK, nil
+}
+
+// withoutLink is err without the link it is about, which net/url and net/http quote
+// in theirs, whole or the piece of it that does not parse.
+func withoutLink(err error) error {
+	var about *url.Error
+	for errors.As(err, &about) {
+		if about.Op == "parse" {
+			return errors.New("not an address that parses")
+		}
+		err = about.Err
+	}
+	if strings.Contains(err.Error(), "Location header") {
+		return errors.New("storage redirected to an address that does not parse")
+	}
+	return err
 }

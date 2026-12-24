@@ -97,7 +97,7 @@ func keyOf(session, key string) string { return session + "\x00" + key }
 
 // claim looks the key up and, when the dispatch is to be sent, claims it for
 // this process.
-func (k *dispatchKeys) claim(ctx context.Context, db *sql.DB, session, key, hash string) (claim, error) {
+func (k *dispatchKeys) claim(ctx context.Context, db *sql.DB, session, key string, hash bodyHashes) (claim, error) {
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	now := time.Now()
@@ -124,7 +124,7 @@ func (k *dispatchKeys) claim(ctx context.Context, db *sql.DB, session, key, hash
 		// not seen, or not within the keep: sent
 	case err != nil:
 		return claim{}, err
-	case keptHash != hash:
+	case keptHash != hash.body && keptHash != hash.linked:
 		return claim{reused: true}, nil
 	case state == keyAnswered:
 		return claim{replay: &kept}, nil
@@ -137,7 +137,7 @@ func (k *dispatchKeys) claim(ctx context.Context, db *sql.DB, session, key, hash
 		on conflict (session, idem_key) do update set
 			body_hash = excluded.body_hash, state = excluded.state, status = 0,
 			content_type = '', answer = '', at = excluded.at`,
-		session, key, hash, keySending, now.UnixMilli(),
+		session, key, hash.body, keySending, now.UnixMilli(),
 	); err != nil {
 		return claim{}, err
 	}
@@ -190,9 +190,23 @@ func (w *keepingWriter) Write(b []byte) (int, error) {
 	return w.ResponseWriter.Write(b)
 }
 
-// bodyHash is what a dispatch asks for, as the bridge reads it: two bodies that
-// differ in their spelling alone ask for the same.
-func bodyHash(req dispatchRequest) (string, error) {
+// bodyHashes is what a dispatch asks for, as the bridge reads it: two bodies that
+// differ in their spelling alone ask for the same. So do two that differ in the
+// link their file is fetched from: a caller signs a new one for each try, and the
+// file is the content's. linked is the hash with the link, which v0.4.0 kept, and
+// its keys are still sent again; for a body with no link the two are one.
+type bodyHashes struct{ body, linked string }
+
+func hashBody(req dispatchRequest) (hashes bodyHashes, err error) {
+	if hashes.linked, err = hashOf(req); err != nil {
+		return hashes, err
+	}
+	req.MediaURL = ""
+	hashes.body, err = hashOf(req)
+	return hashes, err
+}
+
+func hashOf(req dispatchRequest) (string, error) {
 	canonical, err := json.Marshal(req)
 	if err != nil {
 		return "", err
@@ -219,7 +233,7 @@ func (s *Server) dispatchOnce(w http.ResponseWriter, r *http.Request, session *S
 		apiError(w, r, http.StatusBadRequest, "", fmt.Sprintf("Idempotency-Key is %d bytes, at most %d", len(key), IDEMPOTENCY_KEY_MAX), nil)
 		return
 	}
-	hash, err := bodyHash(req)
+	hash, err := hashBody(req)
 	if err != nil {
 		apiError(w, r, http.StatusBadRequest, "", err.Error(), nil)
 		return

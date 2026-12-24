@@ -855,6 +855,9 @@ respelled number, an `@handle`); either admitted is enough.
 | was answered anything else (`409 outside_filter`, `429`, `503`, …) | Sends again: nothing went out the first time |
 | comes with another body | `422 key_reused` |
 
+Another `media_url` is not another body: a link signed anew for each try names
+the same file.
+
 The platform's own send id is derived from the key: Telegram's `random_id`,
 WhatsApp's message id. A resend after a crash between the send and its answer
 carries the same id: Telegram discards a repeated `random_id`, and on both the
