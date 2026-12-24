@@ -213,6 +213,20 @@ func (m *Manager) forgetTry(session, id string) {
 	m.tries.note(session, id, false)
 }
 
+// uncountTry takes back the last try counted at id, which was none.
+func (m *Manager) uncountTry(session, id string) {
+	taken, err := m.store.DB.Exec(`
+		update bridge_intake_tries set tries = tries - 1
+		where address = $1 and message_id = $2 and tries > 1`, session, id)
+	if err != nil {
+		m.log.Warnf("Take back a try of message %s for %s failed: %v", id, session, err)
+		return
+	}
+	if n, _ := taken.RowsAffected(); n == 0 {
+		m.forgetTry(session, id)
+	}
+}
+
 // ACKED_RETRY is the wait before each try again of an event WhatsApp was told
 // of before the handler ran: a receipt, a group's notification (its change, the
 // account joining it, its picture), a call, a change to the account's view of a
@@ -714,9 +728,9 @@ func (m *Manager) unwrittenLoss(ctx context.Context, key string) (loss, error) {
 // importPending fetches and posts the session's kept history syncs until none is
 // left, the session is no longer the bridge's, or one cannot be fetched while the
 // session is offline (its next connection resumes). One that fails INTAKE_TRIES
-// times is let go with a gap of cause "intake". Its try is counted before it is
-// fetched, and taken back when it was none, so a sync the process stops over is
-// let go as well.
+// times is let go with a gap of cause "intake". Its try is counted once there is
+// room for it, before it is fetched (fetchHistory), and taken back when it was none,
+// so a sync the process stops over is let go as well, and one that waits is not.
 func (m *Manager) importPending(session *Session) {
 	ctx := context.Background()
 	key := session.key().String()
@@ -730,14 +744,21 @@ func (m *Manager) importPending(session *Session) {
 		}
 
 		// one whose last try is counted already never came back from it
-		tried := row.tries < INTAKE_TRIES
+		before := row.tries
+		tried := before < INTAKE_TRIES
 		fetched, err := false, errors.New("the bridge stopped while it imported it")
 		if tried {
-			if cerr := m.countHistoryTries(row, row.tries+1); cerr != nil {
-				m.log.Errorf("Count the try at a history sync for %s failed, left for the next connection: %v", key, cerr)
+			fetched, err = m.importOne(ctx, session, row)
+			if err != nil && row.tries == before && !errors.Is(err, errUncounted) {
+				// it failed before there was room for it
+				if cerr := m.countHistoryTries(row, before+1); cerr != nil {
+					err = fmt.Errorf("%w: %v", errUncounted, cerr)
+				}
+			}
+			if errors.Is(err, errUncounted) {
+				m.log.Errorf("Count the try at a history sync for %s failed, left for the next connection: %v", key, err)
 				return
 			}
-			fetched, err = m.importOne(ctx, session, row)
 		}
 		if err == nil {
 			if _, err := m.store.DB.Exec(`delete from bridge_history_pending where id = $1`, row.id); err != nil {

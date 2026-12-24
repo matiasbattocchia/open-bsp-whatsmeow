@@ -292,6 +292,63 @@ func TestOnlyAStoppedProcessLeavesATry(t *testing.T) {
 	}
 }
 
+// A file that waits for its room, before its first try or between two, was not touched:
+// a process that stops meanwhile did not stop over it, and the message arrives with it
+// however often that happens. Catches the try counted before the wait: three restarts
+// of a busy bridge, and a file nobody read was given up on.
+func TestAFileThatWaitsIsNotTried(t *testing.T) {
+	m, session, mapping := intakeHarness(t)
+	setFor(t, &carryBudget, carryBudget)
+	wire := &fakeWire{download: func(whatsmeow.DownloadableMessage) ([]byte, error) { return []byte("%PDF"), nil }}
+	for range MEDIA_TRIES + 1 {
+		carryBudget = &budget{small: newLane(CARRY_SMALL), large: newLane(CARRY_LARGE)} // the next process's
+		empty := filled(t, carryBudget.small)
+		m.wire = func(*Session) waWire { return wire }
+		waiting := doing(func() { m.handleEvent(session, documentFrom("D1", 4)) })
+		time.Sleep(50 * time.Millisecond)
+		if tried := rows(t, m, "bridge_intake_tries"); len(tried) != 0 {
+			t.Errorf("a file that waits has the tries %v", tried)
+		}
+		stopped := m
+		m, session = restarted(t, m, mapping)
+		_, _ = stopped.store.DB.Exec(`create trigger stopped before insert on bridge_stream begin select raise(abort, 'stopped'); end`)
+		empty()
+		<-waiting
+		_, _ = stopped.store.DB.Exec(`drop trigger stopped`)
+		_, _ = stopped.store.DB.Exec(`delete from bridge_intake_tries`) // the message's own, that the trigger failed
+	}
+	m.wire = func(*Session) waWire { return wire }
+	m.handleEvent(session, documentFrom("D1", 4))
+	if file := onlyMessage(t, m, session).Content.File; file == nil || file.Size != 4 {
+		t.Errorf("the file arrived as %+v", file)
+	}
+}
+
+// A file that stalls is not touched between its tries, and the times the process
+// stopped over it are remembered through them. Catches a file that stalls first and
+// then stops the process, each time as if it were the first.
+func TestAFileThatStallsKeepsItsTries(t *testing.T) {
+	m, session, _ := intakeHarness(t)
+	setFor(t, &DOWNLOAD_RETRY, []time.Duration{time.Millisecond, time.Millisecond})
+	key := session.key().String()
+	if _, err := m.countTry(key, mediaTry("D1")); err != nil { // the process stopped over it once
+		t.Fatal(err)
+	}
+	var held, between []string
+	kept := func() string { return fmt.Sprint(rows(t, m, "bridge_intake_tries")) }
+	tries := 0
+	_, _, _ = download{
+		most:  10,
+		hold:  func(context.Context, int64) (*room, error) { between = append(between, kept()); return nil, nil },
+		read:  func(context.Context) ([]byte, error) { held = append(held, kept()); return nil, errStalled },
+		touch: func() (err error) { tries, err = m.countTry(key, mediaTry("D1")); return err },
+		let:   func() { m.uncountTry(key, mediaTry("D1")) },
+	}.run(context.Background())
+	if tries != 2 || len(held) != 3 || held[0] != held[2] || between[0] != between[2] || held[0] == between[0] {
+		t.Errorf("tries %d: %v as it was read, %v as it waited", tries, held, between)
+	}
+}
+
 // A message is lost once when its device is replaced, whether the process stopped
 // over its file, the store refused it, or both.
 func TestAMessageLeftWithItsFilesTryIsLostOnce(t *testing.T) {
@@ -385,6 +442,46 @@ func TestAHistorySyncThatStopsTheProcessIsLetGo(t *testing.T) {
 	}
 	if gap := gapOf(t, items[0]); gap["cause"] != gapIntake {
 		t.Errorf("the gap says %v", gap)
+	}
+}
+
+// A history sync that waits for its room was not tried either, and is imported however
+// often the process stops meanwhile. Catches the try counted before the wait: a sync of
+// another session's that stops the process took the ones behind it along.
+func TestAHistorySyncThatWaitsIsNotTried(t *testing.T) {
+	m, session, _ := intakeHarness(t)
+	empty := filled(t, historyLane)
+	m.handleEvent(session, historySyncEvent(t, "HS1", roomAt))
+	time.Sleep(50 * time.Millisecond)
+	var tries int
+	if err := m.store.DB.QueryRow(`select tries from bridge_history_pending`).Scan(&tries); err != nil || tries != 0 {
+		t.Errorf("a history sync that waits has %d tries (%v)", tries, err)
+	}
+	empty()
+	awaitImport(t, m.store)
+	if got := len(streamMessages(t, m.stream, session.key().String())); got != 1 {
+		t.Errorf("%d messages imported, want 1", got)
+	}
+}
+
+// A history sync that fails before there is room for it was tried all the same: it is
+// let go with a gap after INTAKE_TRIES. Catches one tried for ever, and every sync
+// behind it with it.
+func TestAHistorySyncThatFailsBeforeItsRoomIsLetGo(t *testing.T) {
+	m, session, mapping := intakeHarness(t)
+	m.mu.Lock()
+	delete(m.sessions, session.key()) // kept, and not imported yet
+	m.mu.Unlock()
+	m.handleEvent(session, historySyncEvent(t, "HS1", roomAt))
+	if _, err := m.store.DB.Exec(`update bridge_history_pending set notification = $1`, []byte{0xff}); err != nil {
+		t.Fatal(err)
+	}
+	next, again := restarted(t, m, mapping)
+	next.intakeBackoff = []time.Duration{time.Millisecond}
+	next.importHistory(again)
+	awaitImport(t, m.store)
+	if words := wordsOf(t, next.stream, again.key().String()); fmt.Sprint(words) != "[gap/org/intake]" {
+		t.Errorf("the stream says %v, want the gap", words)
 	}
 }
 

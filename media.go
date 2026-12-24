@@ -164,6 +164,12 @@ type download struct {
 	declared, most int64
 	hold           func(ctx context.Context, size int64) (*room, error)
 	read           func(ctx context.Context) ([]byte, error)
+
+	// touch is called as there is room, before a byte is read, and let when the room
+	// is given back for another try: a process that stops in between stopped over
+	// the file, one that stops while the file waits did not.
+	touch func() error
+	let   func()
 }
 
 // run downloads the file and answers it with the room its bytes take, which the caller
@@ -190,6 +196,7 @@ func (d download) run(ctx context.Context) ([]byte, *room, error) {
 		default:
 			return nil, nil, err
 		}
+		d.let()
 		time.Sleep(wait)
 	}
 }
@@ -207,6 +214,9 @@ func (d download) once(ctx context.Context, size int64) ([]byte, *room, error) {
 			held.leave()
 		}
 	}()
+	if err := d.touch(); err != nil {
+		return nil, nil, err
+	}
 	data, err := d.within(ctx, size)
 	if err != nil {
 		return nil, nil, err
@@ -233,9 +243,10 @@ func (d download) within(ctx context.Context, size int64) ([]byte, error) {
 	return data, nil
 }
 
-// errUncounted is a file left untouched because the try could not be counted: the
-// store refuses its writes, so the message is left for WhatsApp to deliver again.
-var errUncounted = errors.New("the try at the file could not be counted")
+// errUncounted is a file, or a history sync, left untouched because the try could not
+// be counted: the store refuses its writes, so the message is left for WhatsApp to
+// deliver again, and the sync for the next connection.
+var errUncounted = errors.New("the try could not be counted")
 
 // mediaTry is what the tries at message id's file are kept under, beside those at
 // writing the message (bridge_intake_tries): an id holds no space.
@@ -244,26 +255,16 @@ func mediaTry(id string) string {
 }
 
 // carryMedium hands the medium of message id to the session's receiver, and
-// answers its uri and its size. The try is counted in the store before a byte is
-// read and forgotten once the bytes are let go, so what is left of it says that
-// the process stopped in between.
+// answers its uri and its size. The try is counted in the store once there is room for
+// the medium, before a byte is read, and forgotten once the bytes are let go, so what
+// is left of it says that the process stopped in between.
 func (m *Manager) carryMedium(session *Session, id string, media *inboundMedia) (uri string, size int64, err error) {
 	most, whose := mediaMax(session)
 	if media.size > uint64(most) {
 		return "", 0, fmt.Errorf("store media: a medium of %d bytes is over the %d %s", media.size, most, whose)
 	}
 
-	key := session.key().String()
-	tries, err := m.countTry(key, mediaTry(id))
-	if err != nil {
-		return "", 0, fmt.Errorf("%w: %v", errUncounted, err)
-	}
-	if tries > MEDIA_TRIES {
-		// kept until the message is written, which may take another delivery
-		return "", 0, fmt.Errorf("download media: the bridge stopped %d times while it handled this file", tries-1)
-	}
-
-	receiver := session.receiver.Base()
+	receiver, key, touched := session.receiver.Base(), session.key().String(), false
 	data, held, err := download{
 		declared: int64(media.size),
 		most:     most,
@@ -272,6 +273,22 @@ func (m *Manager) carryMedium(session *Session, id string, media *inboundMedia) 
 		},
 		read: func(ctx context.Context) ([]byte, error) {
 			return m.wireOf(session).Download(ctx, media.source)
+		},
+		touch: func() error {
+			tries, err := m.countTry(key, mediaTry(id))
+			if err != nil {
+				return fmt.Errorf("%w: %v", errUncounted, err)
+			}
+			if tries > MEDIA_TRIES {
+				// kept until the message is written, which may take another delivery
+				return fmt.Errorf("the bridge stopped %d times while it handled this file", tries-1)
+			}
+			touched = true
+			return nil
+		},
+		let: func() {
+			m.uncountTry(key, mediaTry(id))
+			touched = false
 		},
 	}.run(context.Background())
 	defer held.leave()
@@ -288,14 +305,25 @@ func (m *Manager) carryMedium(session *Session, id string, media *inboundMedia) 
 			err = fmt.Errorf("store media: %w", err)
 		}
 	}
-	m.forgetTry(key, mediaTry(id))
+	if touched {
+		m.forgetTry(key, mediaTry(id))
+	}
 	return uri, int64(len(data)), err
 }
 
 // fetchHistory fetches a kept history sync and reads it, once what it inflates to is
-// known to fit; whatsmeow keeps the names, secrets and settings it carries. It answers
-// the sync with its room, left once it is imported.
+// known to fit; whatsmeow keeps the names, secrets and settings it carries. Its try is
+// counted while it has room, and is not while it waits for some. held is its room,
+// left once it is imported.
 func (m *Manager) fetchHistory(ctx context.Context, session *Session, row *pendingHistory) (*waHistorySync.HistorySync, *room, error) {
+	touch := func() error {
+		if err := m.countHistoryTries(row, row.tries+1); err != nil {
+			return fmt.Errorf("%w: %v", errUncounted, err)
+		}
+		return nil
+	}
+	let := func() { m.uncountHistory(session.key().String(), row) }
+
 	var held *room
 	blob := row.notif.GetInitialHistBootstrapInlinePayload()
 	if blob == nil {
@@ -310,7 +338,9 @@ func (m *Manager) fetchHistory(ctx context.Context, session *Session, row *pendi
 			hold: func(ctx context.Context, size int64) (*room, error) {
 				return historyLane.hold(ctx, size*HISTORY_INFLATES, "")
 			},
-			read: func(ctx context.Context) ([]byte, error) { return session.Client.Download(ctx, &row.notif) },
+			read:  func(ctx context.Context) ([]byte, error) { return session.Client.Download(ctx, &row.notif) },
+			touch: touch,
+			let:   let,
 		}).run(ctx); err != nil {
 			return nil, nil, fmt.Errorf("failed to download: %w", err)
 		}
@@ -328,8 +358,14 @@ func (m *Manager) fetchHistory(ctx context.Context, session *Session, row *pendi
 	}
 	weight := min(inflated+int64(len(blob)), historyLane.size)
 	if held == nil || held.weight < weight {
-		held.leave()
+		if held != nil {
+			held.leave()
+			let()
+		}
 		if held, err = historyLane.hold(ctx, weight, ""); err != nil {
+			return nil, nil, err
+		}
+		if err = touch(); err != nil {
 			return nil, nil, err
 		}
 	}
