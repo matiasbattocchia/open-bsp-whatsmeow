@@ -2,9 +2,6 @@ package main
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
-	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -54,8 +51,10 @@ func TestAFileSentAgainWithANewLinkIsTheSameSend(t *testing.T) {
 
 // v0.4.0 kept the hash of the whole body, its link with it. A key it answered is
 // answered still, a text's and a file's, and nothing is sent twice for the upgrade;
-// and a text's hash is what it was, so v0.4.0 put back knows the keys kept since.
-// Catches every key of the last 24 hours refused as another body's.
+// and a text's hash is what it was, so v0.4.0 put back knows the keys kept since. The
+// hashes here are v0.4.0's own, of these bodies. Catches every key of the last 24
+// hours refused as another body's, by the link left out of the hash or by a field
+// added to what is hashed.
 func TestAKeyV040AnsweredIsAnsweredStill(t *testing.T) {
 	var (
 		mu  sync.Mutex
@@ -65,32 +64,23 @@ func TestAKeyV040AnsweredIsAnsweredStill(t *testing.T) {
 	wire.send = sentBy(&ids, &mu)
 	m, session, server, _ := readServer(t, wire)
 	path := "/sessions/" + session.key().String() + "/dispatch"
-	byV040 := func(body string) string {
-		var req dispatchRequest
-		if err := json.Unmarshal([]byte(body), &req); err != nil {
-			t.Fatal(err)
-		}
-		canonical, _ := json.Marshal(req)
-		sum := sha256.Sum256(canonical)
-		return hex.EncodeToString(sum[:])
-	}
 	kept := func(key string) (hash string) {
 		if err := m.store.DB.QueryRow(`select body_hash from bridge_dispatches where idem_key = $1`, key).Scan(&hash); err != nil {
 			t.Fatal(err)
 		}
 		return hash
 	}
-	for key, body := range map[string]string{
-		"text": textTo("See you at 5"),
-		"file": fileTo("files/a", "https://storage.example/a?sig=1"),
+	for key, sent := range map[string]struct{ body, byV040 string }{
+		"text": {textTo("See you at 5"), "6abce2e431bae57f9a1b9de12cfe93597c3977b4d801583310a757440f76eaca"},
+		"file": {fileTo("files/a", "https://storage.example/a?sig=1"), "d12ec8425ca99cb2966f20d0609351bf2a55c92592aeccdc9623af63ca391c00"},
 	} {
 		if _, err := m.store.DB.Exec(`
 			insert into bridge_dispatches (session, idem_key, body_hash, state, status, content_type, answer, at)
 			values ($1, $2, $3, $4, 200, 'application/json', '{"status":"sent"}', $5)`,
-			session.key().String(), key, byV040(body), keyAnswered, time.Now().UnixMilli()); err != nil {
+			session.key().String(), key, sent.byV040, keyAnswered, time.Now().UnixMilli()); err != nil {
 			t.Fatal(err)
 		}
-		resp, data := dispatchCall(t, server, path, "2", key, body)
+		resp, data := dispatchCall(t, server, path, "2", key, sent.body)
 		if resp.StatusCode != http.StatusOK || resp.Header.Get("Idempotent-Replayed") != "true" {
 			t.Errorf("the %s v0.4.0 sent, sent again: %d %s", key, resp.StatusCode, data)
 		}
@@ -102,7 +92,7 @@ func TestAKeyV040AnsweredIsAnsweredStill(t *testing.T) {
 	if resp, data := dispatchCall(t, server, path, "2", "since", textTo("See you at 6")); resp.StatusCode != http.StatusOK {
 		t.Fatalf("a text: %d %s", resp.StatusCode, data)
 	}
-	if kept("since") != byV040(textTo("See you at 6")) {
+	if kept("since") != "99bfcdeded30497eabba20166d4c9705ea3bed5e1d1029d1a26efec998292e40" {
 		t.Error("a text's key is kept under a hash v0.4.0 does not know")
 	}
 }

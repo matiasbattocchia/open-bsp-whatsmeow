@@ -163,6 +163,15 @@ they rely on the disk's own encryption.
   start. From then on the sessions need the key: keep it, off the store's
   disk. Without it they are locked, never lost ([Sealing](#sealing)).
 
+## Going back from v0.4.1 to v0.4.0
+
+The store is v0.4.0's either way, sealed or not: stop one and start the other. A
+file sent with an `Idempotency-Key` through v0.4.1 is known to v0.4.0 as another
+body: sent again under the same key it answers `422 key_reused`, for 24 hours
+after it was sent. The first answer to the key is the one to go by, and a file whose
+answer never came is asked for again before going back. Texts, and every key v0.4.0
+kept itself, are known to both.
+
 ## Deployment
 
 The reference deployment runs on Zeabur (project *OpenBSP*) at
