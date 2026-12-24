@@ -54,6 +54,7 @@ func main() {
 		})
 	}
 	askHistory(cfg.HistoryDays)
+	importUpTo(cfg.HistoryMaxMB)
 	DELIVERY_WINDOW = time.Duration(cfg.WindowHours) * time.Hour
 	WINDOW_MAX = time.Duration(cfg.WindowMaxHours) * time.Hour
 

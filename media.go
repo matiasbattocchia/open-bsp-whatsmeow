@@ -42,10 +42,17 @@ const (
 	MEDIA_TRIES = 3
 )
 
-// HISTORY_MAX is the largest history sync the bridge imports, inflated; one is
-// downloaded up to half of it. Read into its messages a sync
+// HISTORY_MAX is the largest history sync the bridge imports, inflated
+// (HISTORY_MAX_MB); one is downloaded up to half of it. Read into its messages a sync
 // takes several times its size, twenty when they are short.
-var HISTORY_MAX int64 = 128 << 20
+var HISTORY_MAX int64 = DEFAULT_HISTORY_MAX_MB << 20
+
+// importUpTo sets the largest history sync imported, which what the ones imported at
+// once add up to is never over.
+func importUpTo(mb int) {
+	HISTORY_MAX = int64(mb) << 20
+	historyLane = newLane(min(HISTORY_MEMORY, HISTORY_MAX))
+}
 
 // errOverLimit is a file larger than what was to be read of it.
 var errOverLimit = errors.New("the file is larger than what is read of it")

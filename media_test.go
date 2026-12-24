@@ -19,6 +19,7 @@ import (
 
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/proto/waE2E"
+	"go.mau.fi/whatsmeow/proto/waHistorySync"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
 	waLog "go.mau.fi/whatsmeow/util/log"
@@ -483,6 +484,34 @@ func TestAHistorySyncThatFailsBeforeItsRoomIsLetGo(t *testing.T) {
 	if words := wordsOf(t, next.stream, again.key().String()); fmt.Sprint(words) != "[gap/org/intake]" {
 		t.Errorf("the stream says %v, want the gap", words)
 	}
+}
+
+// HISTORY_MAX_MB is the largest history sync imported and what the ones imported at
+// once add up to: what the bridge needs in memory for them follows from it alone.
+func TestHistorySyncsAreImportedUpToTheLimit(t *testing.T) {
+	setFor(t, &HISTORY_MAX, HISTORY_MAX)
+	setFor(t, &historyLane, historyLane)
+	importUpTo(1)
+	if historyLane.size != 1<<20 {
+		t.Errorf("syncs of %d bytes are imported at once, over the limit", historyLane.size)
+	}
+	m, session, _ := intakeHarness(t)
+	sync := waHistorySync.HistorySync{SyncType: waHistorySync.HistorySync_RECENT.Enum()}
+	sync.Conversations = []*waHistorySync.Conversation{{ID: proto.String(anaJID.String()), Name: proto.String(strings.Repeat("a", 1<<20))}}
+	row := &pendingHistory{}
+	proto.Merge(&row.notif, inlineHistory(t, "HS1", &sync).Message.ProtocolMessage.HistorySyncNotification)
+	if _, _, err := m.fetchHistory(context.Background(), session, row); err == nil || !strings.Contains(err.Error(), "inflates to more than the 1048576") {
+		t.Errorf("a sync past the limit: %v", err)
+	}
+	importUpTo(DEFAULT_HISTORY_MAX_MB)
+	if historyLane.size != HISTORY_MEMORY || HISTORY_MAX != 128<<20 {
+		t.Errorf("by default syncs of %d bytes are imported, %d at once", HISTORY_MAX, historyLane.size)
+	}
+	_, held, err := m.fetchHistory(context.Background(), session, row)
+	if err != nil {
+		t.Errorf("the same sync, within the limit: %v", err)
+	}
+	held.leave()
 }
 
 // A history sync that inflates past HISTORY_MAX is refused without being kept in

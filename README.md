@@ -71,6 +71,7 @@ open-bsp-whatsmeow ─►  whatsapp-web-webhook     (inbound messages)   │
 | `EXIT_WITH_STDIN` | no     | Set: the bridge exits when its stdin closes, so a parent that holds the other end takes it along when it goes, however it goes |
 | `LOG_LEVEL`     | no       | Default `INFO`. Levels are colored on a terminal unless `NO_COLOR` is set |
 | `HISTORY_DAYS`  | no       | How many days of history a pairing that names no range asks the phone for, as a full sync. Default `60`. The request rides the pairing, so a number already paired keeps what it got |
+| `HISTORY_MAX_MB` | no      | The largest history sync the bridge imports, in MB as it inflates. Default `128`. What one takes in memory is many times that. See [History and memory](#history-and-memory) |
 | `WINDOW_HOURS`  | no       | How long an item stays owed (unread in a pull session's stream, undelivered in a push session's outbox) for a session that asks no `window_hours` of its own. Default `12`, v0.3.0's. Past it the item is dropped and a `gap` word says so |
 | `WINDOW_MAX_HOURS` | no    | The longest window a session may ask; more is `422 invalid`. Default `168` (a week), and never shorter than `WINDOW_HOURS`. A pull session's unread media are kept with their items, so a longer window costs disk |
 | `DEVICE_NAME`   | no       | The name the phone lists the bridge under in Linked devices. Default `OpenBSP`. Fixed at pairing: a device already linked keeps its name |
@@ -80,6 +81,30 @@ open-bsp-whatsmeow ─►  whatsapp-web-webhook     (inbound messages)   │
 
 OpenBSP side (`supabase/functions/.env`): set `WHATSAPP_WEB_URL` to this
 service's base URL and `WHATSAPP_WEB_TOKEN` to the same token.
+
+### History and memory
+
+The phone sends the history a pairing asks for in syncs, compressed, and the
+bridge reads each of them whole. For each MB a sync inflates to, that takes the
+process some 45 MB when its messages are a few words long, 25 when they are a
+hundred characters and 7 when they are a thousand. The syncs imported at once,
+over every session, add up to 32 MB or to `HISTORY_MAX_MB` when that is less, and
+a larger one is imported alone. So the default asks for 6 GB at the very worst,
+on top of what files take.
+
+- **Under a memory limit, set `GOMEMLIMIT`** to about 85% of it (`850MiB` for
+  1 GB). Go reads it itself, and gives memory back sooner as it nears: under 1 GB
+  a sync of 24 MB of short messages stops the process without it, and one of 32
+  is imported with it, more slowly.
+- **`HISTORY_MAX_MB` refuses what does not fit**: under 1 GB, 16 is imported when
+  no files are being handled, with or without `GOMEMLIMIT`. With every file the
+  bridge has room for, 8 is, and only with it.
+- **A sync that is refused, or that stops the process, is let go after five
+  tries** with a `gap` of cause `intake`, and the bridge goes on with the next.
+  Its messages are lost: the gap says from when to when, in any chat, and
+  `POST …/history` asks the phone for a chat's again, as far as it answers. So is
+  what else the sync carried: people's names, which phone number is behind which
+  LID, and the secrets that open later votes and edits of its messages.
 
 ### Sealing
 

@@ -38,6 +38,9 @@ type Config struct {
 	// The request rides the pairing, so a number already paired keeps what
 	// it got.
 	HistoryDays uint32
+	// The largest history sync imported, in MB as it inflates (HISTORY_MAX_MB):
+	// what one takes in memory is many times that.
+	HistoryMaxMB int
 	// The delivery window of a session that asks none (WINDOW_HOURS), and the
 	// longest one a session may ask (WINDOW_MAX_HOURS), in hours.
 	WindowHours    int
@@ -60,6 +63,10 @@ const (
 // says nothing.
 const DEFAULT_HISTORY_DAYS = 60
 
+// DEFAULT_HISTORY_MAX_MB is the largest history sync imported when HISTORY_MAX_MB
+// says nothing.
+const DEFAULT_HISTORY_MAX_MB = 128
+
 func ConfigFromEnv() (*Config, error) {
 	cfg := &Config{
 		DatabaseURL: os.Getenv("DATABASE_URL"),
@@ -81,6 +88,9 @@ func ConfigFromEnv() (*Config, error) {
 		return nil, err
 	}
 	cfg.HistoryDays = days
+	if cfg.HistoryMaxMB, err = historyMaxMB(os.Getenv("HISTORY_MAX_MB")); err != nil {
+		return nil, err
+	}
 	if cfg.WindowHours, cfg.WindowMaxHours, err = windowHours(
 		os.Getenv("WINDOW_HOURS"), os.Getenv("WINDOW_MAX_HOURS"),
 	); err != nil {
@@ -115,6 +125,19 @@ func historyDays(raw string) (uint32, error) {
 		return 0, fmt.Errorf("HISTORY_DAYS must be a whole number of days, 1 or more (got %q)", raw)
 	}
 	return uint32(days), nil
+}
+
+// historyMaxMB reads HISTORY_MAX_MB: a whole number of MB, at least one, and
+// DEFAULT_HISTORY_MAX_MB when unset.
+func historyMaxMB(raw string) (int, error) {
+	if raw == "" {
+		return DEFAULT_HISTORY_MAX_MB, nil
+	}
+	mb, err := strconv.ParseUint(raw, 10, 16)
+	if err != nil || mb == 0 {
+		return 0, fmt.Errorf("HISTORY_MAX_MB must be a whole number of MB, 1 or more (got %q)", raw)
+	}
+	return int(mb), nil
 }
 
 // windowHours reads WINDOW_HOURS and WINDOW_MAX_HOURS: whole numbers of hours,
