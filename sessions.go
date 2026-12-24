@@ -378,6 +378,8 @@ type Manager struct {
 	mu       sync.RWMutex
 	sessions map[sessionKey]*Session    // by owner and number
 	pending  map[string]*PendingSession // by pairing session id
+	// Whose turn it is to change which session a key names (turn).
+	turns sync.Map // sessionKey → *sync.Mutex
 
 	// How a profile and its picture are read (profiles.go), nil the session's own
 	// client, and how often, zero PROFILE_TICK.
@@ -1065,6 +1067,7 @@ func (m *Manager) completePairing(session *Session, ownJID types.JID) {
 	}
 	ctx := context.Background()
 	key := sessionKey{owner: session.OrganizationID, address: ownJID.User}
+	defer m.turn(key)() // the end of the session held there, when it is ending, comes first
 	old := m.Get(key)
 	replaced := ""
 	if old != nil {
@@ -1131,6 +1134,16 @@ func (m *Manager) completePairing(session *Session, ownJID types.JID) {
 	); err != nil {
 		m.log.Errorf("Notify connected for %s failed: %v", ownJID, err)
 	}
+}
+
+// turn waits until nothing else is changing which session key names, a pairing that
+// takes the place or the end of the one held, and answers what gives the turn up. The
+// two write and drop the same rows, under the key.
+func (m *Manager) turn(key sessionKey) (done func()) {
+	lock, _ := m.turns.LoadOrStore(key, new(sync.Mutex))
+	held := lock.(*sync.Mutex)
+	held.Lock()
+	return held.Unlock
 }
 
 // settled waits for the session's pairing, when one is completing.
@@ -1344,6 +1357,12 @@ func (m *Manager) Logout(ctx context.Context, session *Session) error {
 // there is nothing left to forget: replace did, and what is kept under the key is
 // the new one's.
 func (m *Manager) forget(ctx context.Context, session *Session) error {
+	defer m.turn(session.key())()
+	return m.forgetHeld(ctx, session)
+}
+
+// forgetHeld is forget for a caller that has the key's turn.
+func (m *Manager) forgetHeld(ctx context.Context, session *Session) error {
 	m.mu.Lock()
 	held := m.sessions[session.key()] == session
 	if held {

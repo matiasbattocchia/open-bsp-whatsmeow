@@ -4,9 +4,15 @@ import (
 	"context"
 	"path/filepath"
 	"reflect"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"google.golang.org/protobuf/proto"
+
+	"go.mau.fi/whatsmeow/proto/waE2E"
+	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
 	waLog "go.mau.fi/whatsmeow/util/log"
 )
@@ -226,4 +232,110 @@ func TestASessionsEndLeavesAnotherOwnersPairingOfItsJID(t *testing.T) {
 	if held == nil || held.locked.Load() || !reflect.DeepEqual(keysOf(held.Client.Store), keys) {
 		t.Errorf("the other owner's session did not outlive the first one's end: %+v", held)
 	}
+}
+
+// slowWord is a stream that is slow to take a session's last word: it says it was
+// asked, and waits to be let go.
+type slowWord struct {
+	*Stream
+	asked, release chan struct{}
+}
+
+func (r *slowWord) PostSessionEvent(event SessionEvent) error {
+	if event.Event == "logged_out" {
+		close(r.asked)
+		<-r.release
+	}
+	return r.Stream.PostSessionEvent(event)
+}
+
+// A session that ends as its owner's new pairing completes is said and forgotten
+// before the pairing takes its key, whatever is slow of it. Catches logged_out said
+// after the new pairing's connected, which leaves its consumer with a session it
+// takes for ended.
+func TestASessionsLastWordComesBeforeThePairingThatFollowsIt(t *testing.T) {
+	m, held := pullHarness(t)
+	old := heldSession(t, m, "org", held.Address, 1)
+	slow := &slowWord{Stream: m.stream, asked: make(chan struct{}), release: make(chan struct{})}
+	old.receiver = slow
+	var both sync.WaitGroup
+	both.Go(func() { m.handleEvent(old, &events.LoggedOut{Reason: events.ConnectFailureLoggedOut}) })
+	<-slow.asked
+	both.Go(func() { pairs(t, m, "org", held.Address, 2, deliveryPull, m.stream) })
+	time.Sleep(50 * time.Millisecond)
+	close(slow.release)
+	both.Wait()
+	want := []string{"logged_out/org/unlinked", "connected/org"}
+	if got := wordsOf(t, m.stream, old.key().String()); !reflect.DeepEqual(got, want) {
+		t.Errorf("the stream says %v, want %v", got, want)
+	}
+	if now := m.Get(old.key()); now == nil || now == old {
+		t.Errorf("the bridge holds %+v, want the new pairing", now)
+	}
+}
+
+// A pairing that follows its owner's session as it ends stands with all of what is its
+// own: the rule it named, the chats it saw, its mapping. Catches the end that took the
+// old session off, and dropped what is kept under the key once the pairing had written
+// its own there: with its rule gone, every chat it ignored passed.
+func TestASessionsEndTakesNothingOfThePairingThatFollowsIt(t *testing.T) {
+	eachEngine(t, func(t *testing.T, newStore func() string) {
+		path := newStore()
+		sealer := &fileSealer{path: writeKey(t, t.TempDir(), "a")}
+		pairedSealed(t, path, sealer, "org")
+		m, _ := startedBridge(t, path, sealer, time.Hour)
+		key := sessionKey{owner: "org", address: sealedNumber}
+		old := m.Get(key)
+
+		// the end is slow, once the bridge no longer holds the session: at the chats
+		// it forgets last, and on Postgres, where a pairing can write meanwhile, at
+		// the account's rows, which go before its rule
+		old.chats.mu.Lock()
+		if strings.HasPrefix(path, "postgres") {
+			if _, err := m.store.DB.Exec(`
+				create function slow() returns trigger language plpgsql as 'begin perform pg_sleep(0.3); return null; end';
+				create trigger slow before delete on bridge_profiles for each statement execute function slow()`); err != nil {
+				t.Fatal(err)
+			}
+		}
+		ended, stands := make(chan struct{}), make(chan struct{})
+		go func() {
+			defer close(ended)
+			m.handleEvent(old, &events.LoggedOut{Reason: events.ConnectFailureLoggedOut})
+		}()
+		for deadline := time.Now().Add(5 * time.Second); m.Get(key) != nil; time.Sleep(time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Fatal("the session logged out is still held")
+			}
+		}
+
+		paired := sealedPairing(t, m, "org", 2, ruleOf(t, `{"revision": "named", "mode": "none", "watch": ["5491166660200"]}`))
+		id, watched := *paired.Client.Store.ID, types.NewJID("5491166660200", types.DefaultUserServer)
+		go func() {
+			defer close(stands)
+			m.handleEvent(paired, &events.PairSuccess{ID: id})
+			m.handleEvent(paired, messageFrom(watched, "M1", &waE2E.Message{Conversation: proto.String("hola")}))
+			if err := m.writeChats(paired); err != nil {
+				t.Errorf("writeChats: %v", err)
+			}
+		}()
+		select {
+		case <-stands: // it did not wait for the end
+		case <-time.After(200 * time.Millisecond):
+		}
+		old.chats.mu.Unlock()
+		<-ended
+		<-stands
+
+		next, _ := startedBridge(t, path, sealer, time.Hour)
+		if held := next.Get(key); held == nil || held.DeviceJID != id.String() {
+			t.Fatalf("a restart holds %+v, want the new pairing", held)
+		}
+		if got := storedRevision(t, next.store, key.String()); got != "named" {
+			t.Errorf("the pairing's rule is %q, want the one it named", got)
+		}
+		if seen := rows(t, m, "bridge_chats"); len(seen) != 1 {
+			t.Errorf("the pairing saw a chat and the store keeps %d", len(seen))
+		}
+	})
 }

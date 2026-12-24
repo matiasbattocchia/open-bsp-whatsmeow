@@ -84,6 +84,12 @@ func (m *Manager) handle(session *Session, evt any) error {
 			m.failPending(session, reason, fmt.Sprintf("logged out: %v", v.Reason))
 			return nil
 		}
+		// The word and what it ends are one step for a pairing of the number again:
+		// it comes after both, or it replaced the session and neither is said.
+		defer m.turn(session.key())()
+		if session.retired.Load() {
+			return nil
+		}
 		m.log.Warnf("Session %s logged out (reason %d)", session.Address, v.Reason)
 		// what it held of a queue still draining is owed, before the word that ends it
 		if err := m.flushOffline(session); err != nil {
@@ -101,7 +107,7 @@ func (m *Manager) handle(session *Session, evt any) error {
 		// The phone unlinked us: whatsmeow has already deleted the device, so
 		// our mapping goes with it. Nothing short of a new pairing brings this
 		// session back.
-		if err := m.forget(context.Background(), session); err != nil {
+		if err := m.forgetHeld(context.Background(), session); err != nil {
 			m.log.Errorf("Forget %s failed: %v", session.Address, err)
 		}
 
